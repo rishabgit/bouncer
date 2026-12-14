@@ -156,8 +156,19 @@ export interface PlatformSelectors {
 export interface PlatformAdapter {
   siteId: SiteId;
   selectors: PlatformSelectors;
+  /** Rows with cached sizes can unmount independently of their decisions. */
+  readonly virtualized?: boolean;
+  /** A first-frame hide can precede the new article's live decision. */
+  hasHiddenPermalink?(url: string): boolean;
+  /** Drop permalink rules and measure each released row when mounted. */
+  releaseHiddenPosts?(release: (url: string) => boolean): void;
+  readonly hasDeferredRestores?: boolean;
+  /** In-flow sidebar layouts may render their search field after hydration. */
+  positionSidebarBox?(box: HTMLElement, column: Element): void;
   extractPostContent(article: HTMLElement): PostContent;
   shouldProcessCurrentPage(): boolean;
+  /** A composer or media viewer can leave the current timeline in place. */
+  isOverlayRoute?(): boolean;
   isMainPost(article: HTMLElement): boolean;
   /**
    * True when the current page is a permalink / conversation view — the

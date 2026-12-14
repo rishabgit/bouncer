@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en" data-app-version="harness">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bouncer UI harness · x-web</title>
+<link rel="stylesheet" href="/ext/content.css">
+<link rel="stylesheet" href="/ext/adapters/twitter/twitter.css">
+<style>
+  body { margin: 0; font: 15px/1.4 system-ui, sans-serif; color: #0f1419; background: white; }
+  #layout { display: flex; justify-content: center; }
+  header { width: 88px; }
+  main { width: 600px; border-inline: 1px solid #eff3f4; }
+  [role="tablist"] { display: flex; gap: 32px; padding: 14px 16px; border-bottom: 1px solid #eff3f4; }
+  [aria-selected="true"] { font-weight: 700; }
+  main a { color: inherit; text-decoration: none; }
+  #timeline { margin: 0; padding: 0; list-style: none; }
+  #timeline > li > div { padding: 12px 16px; border-bottom: 1px solid #eff3f4; }
+  [data-anchor-to-hovered-child], [role="group"], [role="group"] > div:last-child { display: flex; align-items: center; gap: 8px; }
+  [data-slot="embedded-tweet-frame"] { margin-top: 8px; padding: 12px; border: 1px solid #cfd9de; border-radius: 12px; }
+  [role="group"] { margin-top: 8px; justify-content: space-between; }
+  [role="group"] button { border: 0; background: none; color: #536471; }
+  aside { width: 350px; padding: 0 16px; }
+  aside > div { position: sticky; top: 0; }
+  aside > div > div:last-child { display: flex; flex-direction: column; gap: 12px; }
+  .search { position: sticky; top: 0; padding: 6px 0; background: white; }
+  .search input { width: 100%; padding: 10px 16px; border: 1px solid #cfd9de; border-radius: 20px; }
+</style>
+</head>
+<body>
+<div id="layout">
+  <header><nav role="navigation" aria-label="Primary">Home</nav></header>
+  <main>
+    <nav role="navigation">
+      <div role="tablist">
+        <a role="tab" aria-selected="true" href="/home?app=x-web">For you</a>
+        <a role="tab" aria-selected="false" href="/home?app=x-web">Following</a>
+      </div>
+    </nav>
+    <section aria-label="Timeline"><ul id="timeline"></ul></section>
+  </main>
+  <aside>
+    <div>
+      <div></div>
+      <div>
+        <div class="search">
+          <form role="search"><input type="search" aria-label="Search" placeholder="Search"><div></div></form>
+        </div>
+        <section>Sidebar card</section>
+      </div>
+    </div>
+  </aside>
+</div>
+<script src="/mock-chrome.js"></script>
+<script>
+  // Keep Home controls local and preserve the feed when changing tabs.
+  const tabs = document.querySelectorAll('[role="tab"]');
+  for (const tab of tabs) {
+    tab.addEventListener('click', event => {
+      event.preventDefault();
+      for (const item of tabs) item.setAttribute('aria-selected', String(item === tab));
+    });
+  }
+  document.querySelector('form[role="search"]').addEventListener('submit', event => event.preventDefault());
+
+  // Only synthetic posts. #1 and #2 quote #3, which also appears on its own.
+  const posts = [
+    { text: 'Can anyone verify this prediction?', note: 'The chart has no source.', quote: 3 },
+    { text: '', quote: 3 },
+    { text: 'This token will double in price tomorrow!' },
+  ];
+  for (let i = 4; i <= 40; i++) {
+    posts.push({ text: `Day ${i} of growing tomatoes on the balcony.` });
+  }
+
+  // The real page-world extractor follows the article's React fiber to the
+  // environment and resolves linked records through the Relay source.
+  const records = new Map();
+  const environment = { getStore: () => ({ getSource: () => records }) };
+  const provider = { memoizedProps: { value: { environment } } };
+  const tweetKey = index => btoa(`Tweet:${1000 + index}`);
+  // Record calls to the virtualizer. CSS handles layout in this static list.
+  bouncerHarness.resizes = [];
+  const virtualizer = { resizeItem: (index, size) => bouncerHarness.resizes.push({ index, size }) };
+  const actions = `
+    <div role="group">
+      <div data-engagement-action="reply"><button>Reply</button></div>
+      <div data-engagement-action="retweet"><button>Repost</button></div>
+      <div data-engagement-action="like"><button>Like</button></div>
+      <div data-engagement-action="generic"><button>Views</button></div>
+      <div>
+        <div><span data-engagement-action="bookmark"><button>Save</button></span></div>
+        <button data-engagement-action="share" aria-label="Share">Share</button>
+      </div>
+    </div>`;
+
+  function renderPost(index, embedded = false) {
+    const { text, note, quote } = posts[index - 1];
+    const path = `/synthetic${index}/status/${1000 + index}`;
+    return `
+      <div role="link" data-href="${path}" tabindex="0" ${embedded ? 'data-slot="embedded-tweet-frame"' : ''}>
+        <article>
+          <div data-anchor-to-hovered-child>
+            <a href="https://x.com/synthetic${index}"><div dir="auto">Synthetic ${index}</div></a>
+            <a href="https://x.com/synthetic${index}"><span>@synthetic${index}</span></a>
+          </div>
+          <a href="https://x.com${path}">Jan 1</a>
+          ${text ? `<div dir="auto" lang="en"><span>${text}${note ? '…' : ''}</span></div>` : ''}
+          ${quote ? renderPost(quote, true) : ''}
+          ${embedded ? '' : actions}
+        </article>
+      </div>`;
+  }
+
+  const timeline = document.getElementById('timeline');
+  // Keep canonical status URLs for identity checks without navigating to X.
+  timeline.addEventListener('click', event => {
+    if (event.target.closest('a')) event.preventDefault();
+  });
+  posts.forEach(({ text, note, quote }, offset) => {
+    const index = offset + 1;
+    const user = { core: { name: `Synthetic ${index}`, screen_name: `synthetic${index}` } };
+    const tweet = {
+      __typename: 'Tweet', rest_id: String(1000 + index),
+      core: { user_results: { result: user } },
+      details: { full_text: text },
+    };
+    if (note) tweet.note_tweet = { note_tweet_results: { result: { text: `${text} ${note}` } } };
+    if (quote) tweet.quoted_tweet_results = { result: { __ref: tweetKey(quote) } };
+    records.set(tweetKey(index), tweet);
+
+    const row = document.createElement('li');
+    row.dataset.index = String(offset);
+    row['__reactFiber$harness'] = { memoizedProps: { virtualizer } };
+    row.innerHTML = renderPost(index);
+    row.querySelector('article')['__reactFiber$harness'] = { return: provider };
+    timeline.appendChild(row);
+  });
+</script>
+<script src="/ext/dompurify.js"></script>
+<script src="/ext/dist/TwitterAdapter.js"></script>
+<script src="/ext/dist/content.js"></script>
+</body>
+</html>

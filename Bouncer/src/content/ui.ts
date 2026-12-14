@@ -3,7 +3,7 @@
 import { asyncHandler } from '../shared/async';
 import { escapeHtml, formatPostForEvaluation, parseHTML } from '../shared/utils';
 import { FILTER_LABEL_GUIDANCE } from '../shared/filter-guidance';
-import { decideMatches, MAX_ACTIVE_FILTERS, MAX_FILTERS_CHARACTERS, MAX_FILTERS_WARNING } from '../shared/decision-model';
+import { decideMatches, ownWords, MAX_ACTIVE_FILTERS, MAX_FILTERS_CHARACTERS, MAX_FILTERS_WARNING } from '../shared/decision-model';
 import type { ClassificationDetails, ContentUIDeps, FilteredPost, PostContent, LocalModelStatus } from '../types';
 import { createClassificationDetails } from './classification-details';
 import { localModelStatusView, normalizeLocalModelStatus } from '../shared/engine-status-view';
@@ -216,6 +216,36 @@ function filteredPostKey(post: FilteredPost): string {
   return post.post.postUrl || post.evaluationText.substring(0, 200);
 }
 
+// With reply filtering off there is no automatic cache lookup on remount.
+export function reattachManualHide(article: HTMLElement, decision?: ExplicitPostDecision): boolean {
+  const { adapter } = _deps;
+  if (decision) {
+    if (!decision.userOverride || !decision.shouldHide) return false;
+    // Pause and the composer release the row but keep its live decision.
+    // Never collapse a pending Bounce before its durable write succeeds.
+    if (adapter.virtualized && (!decision.persistence || decision.persistence.state === 'committed')
+        && !hasScheduledFilteredHide(article) && !adapter.getPostContainer(article).dataset.filteredByExtension) {
+      hidePost(article);
+    }
+    return true;
+  }
+  if (!adapter.virtualized) return false;
+  // x-web stores a Bounce snapshot only after the write commits. A remount
+  // can replace the article even before the fade installs its permalink rule.
+  const url = adapter.getPostUrl(article);
+  if (!url || !filteredPostKeys.has(url)) return false;
+  const snapshot = filteredPosts.find(post => post.post.postUrl === url);
+  if (!snapshot?.userOverride) return false;
+  const { matches, evaluationText, reasoning, category } = snapshot;
+  filteredKeyByArticle.set(article, url);
+  rememberPostDecision(article, {
+    identity: postIdentity(adapter, article), shouldHide: true, userOverride: true, matches, evaluationText,
+  });
+  _deps.postReasonings.set(article, { shouldHide: true, userOverride: true, matches, reasoning, category });
+  hidePost(article);
+  return true;
+}
+
 function applyRestoreStatus(button: HTMLButtonElement, errorEl: HTMLElement, status?: RestoreStatus): void {
   button.disabled = status?.pending ?? false;
   button.textContent = status?.pending ? 'Restoring…' : status?.error ? 'Retry Restore' : 'Restore';
@@ -253,6 +283,8 @@ export function removeFilteredPostForArticle(article: HTMLElement, refresh = tru
     filteredPosts.splice(index, 1);
   }
   filteredPostKeys.delete(key);
+  // Bulk edits release once after all live and detached decisions settle.
+  if (refresh) _deps.adapter.releaseHiddenPosts?.(url => url === key);
   filteredKeyByArticle.delete(article);
   if (index !== -1 && refresh) refreshFilteredPostsView();
 }
@@ -260,7 +292,10 @@ export function removeFilteredPostForArticle(article: HTMLElement, refresh = tru
 export function resetPostForRecycling(article: HTMLElement): void {
   restoreFilteredContainer(_deps.adapter.getPostContainer(article), article);
   forgetPostDecision(article);
-  removeFilteredPostForArticle(article);
+  // Reusing a virtual row doesn't revoke the old post's panel entry or
+  // permalink rule. A subsequent Restore still targets the old post.
+  if (_deps.adapter.virtualized) filteredKeyByArticle.delete(article);
+  else removeFilteredPostForArticle(article);
   postDetectorStates.delete(article);
   _deps.postReasonings.delete(article);
   _deps.processedPosts.delete(article);
@@ -269,6 +304,20 @@ export function resetPostForRecycling(article: HTMLElement): void {
   article.removeAttribute('data-ff-pending');
   delete article.dataset.pendingStartTime;
   article.querySelector('.post-verification-bar')?.remove();
+}
+
+// A rule edit also rejudges detached snapshots. Keep surviving live hides
+// even if the corresponding snapshot was evicted from the bounded panel.
+function releaseUnmatchedPermalinks(posts: HTMLElement[]) {
+  const { adapter } = _deps;
+  if (!adapter.virtualized) return;
+  const retained = new Set(filteredPostKeys);
+  for (const article of posts) {
+    if (!currentPostDecision(adapter, article)?.shouldHide) continue;
+    const url = adapter.getPostUrl(article);
+    if (url) retained.add(url);
+  }
+  adapter.releaseHiddenPosts?.(url => !retained.has(url));
 }
 
 /** Reconcile every live hiding unit, including adapter-hidden thread siblings. */
@@ -329,6 +378,7 @@ export function reconcileFilterChanges(phrases: string[], processRestoredPosts =
       filteredPostKeys.delete(filteredPostKey(post));
     }
   }
+  releaseUnmatchedPermalinks(posts);
   refreshFilteredPostsView();
   if (shouldProcessRestoredPosts && processRestoredPosts) _deps.processExistingPosts();
 }
@@ -400,6 +450,7 @@ export function reconcileFilterStrictness(phrases: string[], strictPhrases: read
       filteredPostKeys.delete(filteredPostKey(post));
     }
   }
+  releaseUnmatchedPermalinks(posts);
   refreshFilteredPostsView();
   refreshPhrasePopover();
   syncFilterPhrases();
@@ -417,8 +468,11 @@ export function updateTheme() {
   }
 
   // Also update the document element for CSS selectors that need it
-  document.documentElement.classList.remove('twitter-light', 'twitter-dim', 'twitter-dark');
-  document.documentElement.classList.add(`twitter-${theme}`);
+  const root = document.documentElement.classList;
+  if (!root.contains(`twitter-${theme}`)) {
+    root.remove('twitter-light', 'twitter-dim', 'twitter-dark');
+    root.add(`twitter-${theme}`);
+  }
 }
 
 // ==================== Sidebar Filter ====================
@@ -429,6 +483,10 @@ function updateSidebarFilterVisibility() {
   if (!_deps.adapter.shouldProcessCurrentPage()) {
     filterPhrasesContainer.remove();
     filterPhrasesContainer = null;
+  } else if (_deps.adapter.positionSidebarBox) {
+    // The sticky search wrapper can arrive or move after the initial render.
+    const column = document.querySelector(_deps.adapter.selectors.sidebarContent);
+    if (column) _deps.adapter.positionSidebarBox(filterPhrasesContainer, column);
   }
 }
 
@@ -568,7 +626,7 @@ export function injectFilterPhrasesInput() {
   // Preferred target: inside the sidebar wrapper so our z-index can sit between
   // the fixed search bar (z=2, Home only) and scrolling content (z=0). Falls
   // back to the top of sidebarContent if the wrapper can't be found.
-  const wrapper = findSidebarWrapper(sidebarContent);
+  const wrapper = _deps.adapter.positionSidebarBox ? null : findSidebarWrapper(sidebarContent);
   let insertParent: Element;
   let insertBeforeRef: Node | null;
   let usingWrapper = false;
@@ -595,7 +653,12 @@ export function injectFilterPhrasesInput() {
   filterPhrasesContainer.replaceChildren(parseHTML(buildFilterContainerHTML()));
 
   // Insert at the chosen target (inside the wrapper, or fallback at top of sidebarContent)
-  insertParent.insertBefore(filterPhrasesContainer, insertBeforeRef);
+  if (_deps.adapter.positionSidebarBox) {
+    filterPhrasesContainer.classList.add('filter-phrases-sidebar--in-flow');
+    _deps.adapter.positionSidebarBox(filterPhrasesContainer, insertParent);
+  } else {
+    insertParent.insertBefore(filterPhrasesContainer, insertBeforeRef);
+  }
   if (usingWrapper && wrapper) setupFixedInWrapper(filterPhrasesContainer, wrapper);
 
   // Apply theme and update count
@@ -1722,15 +1785,26 @@ async function restorePostSnapshot(post: FilteredPost, button: HTMLButtonElement
     const snapshot = filteredPosts[index];
     const superseded = snapshot && snapshot !== post && snapshot.userOverride;
     if (!superseded) {
-      for (const target of targets) {
-        if (!isPostIdentityCurrent(_deps.adapter, target.article, target.identity)) continue;
-        if (getPostDecision(target.article) !== target.restoreDecision) continue;
-        restoreFilteredContainer(_deps.adapter.getPostContainer(target.article), target.article);
-        rememberPostDecision(target.article, { identity: target.identity, shouldHide: false, userOverride: true });
-        _deps.postReasonings.set(target.article, { shouldHide: false, reasoning: 'User reported: false positive', userOverride: true });
-        postDetectorStates.delete(target.article);
-        _deps.processedPosts.delete(target.article);
-        markPostVerified(target.article);
+      // X may have unmounted every target, or mounted another copy while
+      // the override was being persisted. Release its rule only on success.
+      _deps.adapter.releaseHiddenPosts?.(url => url === key);
+      const live = targets.filter(target => isPostIdentityCurrent(_deps.adapter, target.article, target.identity)
+        && getPostDecision(target.article) === target.restoreDecision).map(target => target.article);
+      if (_deps.adapter.virtualized && post.post.postUrl) {
+        // Reserve any newly mounted copy against a late automatic verdict.
+        for (const article of _deps.findPosts()) {
+          if (_deps.adapter.getPostUrl(article) !== key || targets.some(target => target.article === article)) continue;
+          if (!currentPostDecision(_deps.adapter, article)?.userOverride) live.push(article);
+        }
+      }
+      for (const article of live) {
+        restoreFilteredContainer(_deps.adapter.getPostContainer(article), article);
+        const identity = postIdentity(_deps.adapter, article);
+        rememberPostDecision(article, { identity, shouldHide: false, userOverride: true });
+        _deps.postReasonings.set(article, { shouldHide: false, reasoning: 'User reported: false positive', userOverride: true });
+        postDetectorStates.delete(article);
+        _deps.processedPosts.delete(article);
+        markPostVerified(article);
       }
       if (index !== -1) {
         filteredRestoreStatuses.delete(filteredPosts[index]);
@@ -1752,6 +1826,9 @@ async function restorePostSnapshot(post: FilteredPost, button: HTMLButtonElement
           || getPostDecision(target.article) !== target.restoreDecision) continue;
       if (rollback.decision) rememberPostDecision(target.article, rollback.decision);
       else forgetPostDecision(target.article);
+      // A remount can be hidden by CSS alone while its cache read is pending.
+      // A missing WeakMap entry is not a keep verdict. Leave Restore available.
+      if (!rollback.decision && _deps.adapter.hasHiddenPermalink?.(key)) continue;
       if (!rollback.decision?.shouldHide) {
         restoreFilteredContainer(_deps.adapter.getPostContainer(target.article), target.article);
         removeFilteredPostForArticle(target.article);
@@ -1827,7 +1904,10 @@ export function storeFilteredPost(article: HTMLElement, contentObj: PostContent,
     filteredRestoreStatuses.delete(evicted);
     evictedSnapshot = true;
   }
-  if (evictedSnapshot) refreshFilteredPostsView();
+  if (evictedSnapshot) {
+    if (_deps.adapter.virtualized) releaseUnmatchedPermalinks(_deps.findPosts());
+    refreshFilteredPostsView();
+  }
   else updateFilteredTabCount();
 }
 
@@ -1926,15 +2006,20 @@ export function hidePost(article: HTMLElement) {
     reply => { const decision = currentPostDecision(_deps.adapter, reply); return !!decision?.userOverride && !decision.shouldHide; });
 }
 
+function canBounce(article: HTMLElement): boolean {
+  const { adapter } = _deps;
+  return article.isConnected && adapter.shouldProcessCurrentPage() && !adapter.isMainPost(article);
+}
+
 /** One atomic background action establishes both the rule and durable override. */
 export async function bouncePost(article: HTMLElement, content: PostContent, phrase: string, reasoning?: string): Promise<boolean> {
-  if (typeof phrase !== 'string') return false;
+  if (typeof phrase !== 'string' || !canBounce(article)) return false;
   phrase = phrase.trim();
   if (!phrase) return false;
   reasoning ??= `User blocked: ${phrase}`;
   const identity = postIdentity(_deps.adapter, article);
   const currentContent = _deps.extractPostContent(article);
-  if (!article.isConnected || currentContent.postUrl !== content.postUrl || formatPostForEvaluation(currentContent) !== formatPostForEvaluation(content)) return false;
+  if (currentContent.postUrl !== content.postUrl || formatPostForEvaluation(currentContent) !== formatPostForEvaluation(content)) return false;
   const matches = [phrase];
   let settlePersistence!: () => void;
   const persistence: DecisionPersistence = {
@@ -1947,20 +2032,28 @@ export async function bouncePost(article: HTMLElement, content: PostContent, phr
   postDetectorStates.delete(article);
   const manualReasoning = { shouldHide: true, reasoning, category: phrase, matches, userOverride: true };
   _deps.postReasonings.set(article, manualReasoning);
-  article.style.transition = 'opacity 0.3s ease';
-  article.style.opacity = '0';
-  scheduleFilteredHide(article, () => {
-    if (!isPostIdentityCurrent(_deps.adapter, article, identity)) return;
-    // A failed newer action can roll back to an automatic hide. Respect the
-    // current identity-valid verdict rather than the old fade's action kind.
-    if (currentPostDecision(_deps.adapter, article)?.shouldHide) hidePost(article);
-    else restoreFilteredContainer(_deps.adapter.getPostContainer(article), article);
-  });
+  const fade = () => {
+    article.style.transition = 'opacity 0.3s ease';
+    article.style.opacity = '0';
+    scheduleFilteredHide(article, () => {
+      if (!isPostIdentityCurrent(_deps.adapter, article, identity)) return;
+      // A failed newer action can roll back to an automatic hide. Respect the
+      // current identity-valid verdict rather than the old fade's action kind.
+      if (currentPostDecision(_deps.adapter, article)?.shouldHide) hidePost(article);
+      else restoreFilteredContainer(_deps.adapter.getPostContainer(article), article);
+    });
+  };
+  // Zeroing a virtual row can immediately unmount it, canceling extraction
+  // and losing the live target for rollback. Wait for the durable write.
+  if (!_deps.adapter.virtualized) fade();
   try {
-    // Durable feedback uses the same complete post text as automatic evaluation;
-    // the DOM display may contain only an excerpt.
-    const [evaluationContent, descriptions] = await Promise.all([
-      _deps.adapter.extractPostContentFromStore(article),
+    // Relay can evict a full note between evaluation and Bounce. The live
+    // identity includes both the permalink and the current DOM excerpt.
+    const prior = persistence.previousDecision;
+    const judgedText = _deps.adapter.virtualized && currentContent.postUrl && prior?.identity === identity
+      ? prior.evaluationText : undefined;
+    const [evaluationText, descriptions] = await Promise.all([
+      judgedText ?? _deps.adapter.extractPostContentFromStore(article).then(post => post && formatPostForEvaluation(post)),
       getDescriptions(_deps.descriptionsKey),
     ]);
     if (!isPostIdentityCurrent(_deps.adapter, article, identity) || getPostDecision(article) !== manualDecision) {
@@ -1973,9 +2066,14 @@ export async function bouncePost(article: HTMLElement, content: PostContent, phr
       showCategoryLimitWarning(warning);
       throw new Error(warning);
     }
-    if (!evaluationContent) throw new Error('Could not extract post data from store. Try Bounce again.');
-    const evaluationText = formatPostForEvaluation(evaluationContent);
-    storeFilteredPost(article, content, reasoning, '', phrase, matches, true, evaluationText);
+    if (evaluationText == null) throw new Error('Could not extract post data from store. Try Bounce again.');
+    if (_deps.adapter.virtualized && ownWords(evaluationText) === 0) {
+      syncBounceButton(article, { identity, hasWords: false });
+      throw new Error('This post has no text of its own.');
+    }
+    if (!canBounce(article)) throw new Error('This page no longer supports Bounce.');
+    const storeSnapshot = () => storeFilteredPost(article, content, reasoning, '', phrase, matches, true, evaluationText);
+    if (!_deps.adapter.virtualized) storeSnapshot();
     persistence.state = 'writing';
     const response: { success?: boolean; error?: string } | undefined = await chrome.runtime.sendMessage({
       type: 'bouncePost', post: evaluationText, phrase, reasoning, siteId: _deps.adapter.siteId,
@@ -1983,6 +2081,10 @@ export async function bouncePost(article: HTMLElement, content: PostContent, phr
     if (!response?.success) throw new Error(response?.error || 'The local Bounce action did not complete.');
     completeDecisionPersistence(persistence, 'committed', { decision: manualDecision, reasoning: manualReasoning });
     if (!isPostIdentityCurrent(_deps.adapter, article, identity) || getPostDecision(article) !== manualDecision) return false;
+    if (_deps.adapter.virtualized && statusFilteringEnabled && _deps.adapter.shouldProcessCurrentPage()) {
+      storeSnapshot();
+      fade();
+    }
     syncFilterPhrases();
     return true;
   } catch (err) {
@@ -2423,7 +2525,7 @@ export function createBounceComposer(
     bounce.disabled = pending || !input.value.trim();
   };
   const showFailure = () => {
-    if (container.querySelector('.ff-category-limit-warning')) return;
+    if (!container.isConnected || container.querySelector('.ff-category-limit-warning')) return;
     error.textContent = 'Couldn’t save this filter. Try again.';
     error.hidden = false;
   };
@@ -2486,8 +2588,29 @@ export function createBounceComposer(
   return { focus: () => input.focus({ preventScroll: true }) };
 }
 
-// Add a local Bounce action beside the post controls.
-export function addBounceButton(article: HTMLElement) {
+export function removeBounceControls() {
+  document.querySelectorAll('.ff-bounce-tooltip').forEach(removeBounceTooltip);
+  document.querySelectorAll('.ff-bounce-button').forEach(button => button.remove());
+}
+
+// Remember the result across action-bar hydration, never across row reuse.
+type BounceEligibility = { identity: string; hasWords: boolean };
+const bounceEligibility = new WeakMap<HTMLElement, BounceEligibility>();
+
+export function syncBounceButton(article: HTMLElement, checked?: BounceEligibility) {
+  if (_deps.adapter.virtualized) {
+    if (checked) {
+      bounceEligibility.set(article, checked);
+    } else {
+      const known = bounceEligibility.get(article);
+      if (known && known.identity === postIdentity(_deps.adapter, article)) checked = known;
+    }
+    const hasWords = checked?.hasWords ?? ownWords(_deps.extractPostContent(article).text) > 0;
+    if (!hasWords) {
+      article.querySelector('.ff-bounce-button')?.remove();
+      return;
+    }
+  }
   if (!_deps.adapter.getShareButton(article)) {
     return;
   }
@@ -2510,6 +2633,7 @@ export function addBounceButton(article: HTMLElement) {
   btn.addEventListener('click', (e) => {
     e.preventDefault();
     e.stopPropagation();
+    if (!canBounce(article)) return;
 
     // If tooltip already open on this button, close it
     if (btnTooltip && btnTooltip.isConnected) {
@@ -2586,13 +2710,14 @@ export function addBounceButton(article: HTMLElement) {
 
     const identityObserver = new MutationObserver(() => {
       const currentPostKey = `${_deps.adapter.getPostUrl(article) || ''}\n${formatPostForEvaluation(_deps.extractPostContent(article))}`;
-      if (currentPostKey === openedPostKey) return;
+      if (btn.isConnected && currentPostKey === openedPostKey) return;
       btn.title = 'Bounce this tweet';
       removeTooltip();
     });
-    identityObserver.observe(article, {
+    identityObserver.observe(_deps.adapter.getPostContainer(article), {
       childList: true,
       characterData: true,
+      attributeFilter: ['href', 'data-href'],
       subtree: true,
     });
 
@@ -2627,7 +2752,7 @@ export function addBounceButton(article: HTMLElement) {
     });
 
     const composer = createBounceComposer(tooltipContent, async phrase => {
-      const isCurrent = () => tooltip.isConnected
+      const isCurrent = () => tooltip.isConnected && canBounce(article)
         && `${_deps.adapter.getPostUrl(article) || ''}\n${formatPostForEvaluation(_deps.extractPostContent(article))}` === openedPostKey;
       if (!isCurrent()) { removeTooltip(); return false; }
       const descriptions = await getDescriptions(_deps.descriptionsKey);
@@ -2676,6 +2801,9 @@ export function setupBounceTooltipCloser() {
 
 // Hide bouncer sidebar when Twitter's search suggestions menu is open (so it doesn't cover the dropdown)
 export function setupSearchBarHide() {
+  // x-web's suggestions are a popover. Its form's second child is not the
+  // legacy suggestions menu and can be populated even with search closed.
+  if (_deps.adapter.positionSidebarBox) return;
   new MutationObserver(() => {
     const form = _deps.adapter.getSearchForm();
     const secondChild = form?.children[1];

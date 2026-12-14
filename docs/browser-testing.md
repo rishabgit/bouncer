@@ -65,20 +65,36 @@ qualification.
 
 ## Local UI harness
 
-`scripts/ui-harness/` runs the built content scripts on a local X-shaped page
-with 40 synthetic posts, a stand-in for X's post store and stubbed extension
-APIs. Use it to reproduce and check feed UI such as Bounce, the filter box,
-popovers and hiding, without X, a browser profile or Llama.app:
+`scripts/ui-harness/` runs the built content scripts and the real
+`fiber-extractor.js` against 40 synthetic posts per layout. Build the extension
+and start the loopback server from the repository root.
 
 ```bash
 (cd Bouncer && npm run build)
-node scripts/ui-harness/serve.mjs   # http://127.0.0.1:4177/home
+node scripts/ui-harness/serve.mjs
 ```
 
-Every post stays visible unless `bouncerHarness.classify` is replaced from the
-page console, and `bouncerHarness.messages` records what the content script
-sent to the worker. The stub worker keeps the real filter limits but nothing
-survives a reload: there is no evaluation cache, so Bounce and Restore are not
-remembered and post Details are empty. The page copies X's desktop layout, not
-its narrow layout with the bottom bar. The harness does not run the background
-worker, the model or the real X page, so it does not replace the checks above.
+Open [legacy Home](http://127.0.0.1:4177/home) for the Redux stand-in or
+[x-web Home](http://127.0.0.1:4177/home?app=x-web) for the Relay stand-in.
+On both pages, try the filter box, phrase popover, Bounce, **View filtered**
+and Restore. On x-web, check that the box sits below Search and that each
+outer post with its own words has one Bounce action beside Share. Bare quotes
+and embedded posts should have none.
+
+Inspect `bouncerHarness.messages` in the page console. On x-web, the first
+post's `evaluatePost` message should include “The chart has no source.” from
+the full note, without the quoted price prediction. The second post is a bare
+quote and should send no evaluation. The third is the prediction itself and
+should be evaluated separately. Bounce the first post and check that the
+quote appears in the panel. After Restore, the `bouncePost` and
+`overrideCacheEntry` messages should both contain the same full note.
+`bouncerHarness.resizes` records zero-based row indices and requested sizes
+for collapse and restore. Rows stay mounted in normal document flow, so this
+cannot verify scroll offsets or recycling in X's virtualized timeline.
+
+The mock worker keeps posts visible by default. Override
+`bouncerHarness.classify` and edit a filter to trigger fresh evaluations.
+The stub enforces the filter limits but has no evaluation cache. Details are
+empty and reloading resets all changes. Both layouts model desktop Home.
+The harness omits the real background worker, Llama.app and live X, so the
+browser checks above still apply.

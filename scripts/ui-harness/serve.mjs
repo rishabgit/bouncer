@@ -32,12 +32,13 @@ async function extensionFile(encoded) {
   return file.startsWith(extension + sep) ? file : null;
 }
 
-async function route(pathname) {
+async function route({ pathname, searchParams }) {
   // Extension files load from /ext/, as chrome.runtime.getURL resolves them.
   if (pathname.startsWith('/ext/')) return extensionFile(pathname.slice(5));
   if (pathname === '/mock-chrome.js') return join(here, 'mock-chrome.js');
   // /, /home and /<user>/status/<id> all render the feed page.
-  return extname(pathname) ? null : join(here, 'index.html');
+  if (extname(pathname)) return null;
+  return join(here, searchParams.get('app') === 'x-web' ? 'x-web.html' : 'index.html');
 }
 
 createServer(async (request, response) => {
@@ -46,7 +47,7 @@ createServer(async (request, response) => {
     return;
   }
   try {
-    const file = await route(new URL(request.url, 'http://127.0.0.1').pathname);
+    const file = await route(new URL(request.url, 'http://127.0.0.1'));
     if (!file) throw Object.assign(new Error('Not found'), { code: 'ENOENT' });
     const body = await readFile(file);
     response.writeHead(200, { 'content-type': types[extname(file)] || 'application/octet-stream', 'cache-control': 'no-store' });
@@ -57,4 +58,5 @@ createServer(async (request, response) => {
   }
 }).listen(port, '127.0.0.1', () => {
   console.log(`Bouncer UI harness: http://127.0.0.1:${port}/home`);
+  console.log(`             x-web: http://127.0.0.1:${port}/home?app=x-web`);
 });

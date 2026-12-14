@@ -3,6 +3,7 @@
 
 import type { PlatformAdapter, PostContent, PostState, PipelineResponse, BackgroundToContentMessage, DescriptionKey } from '../types';
 import { getStorage, getFilterSettings } from '../shared/storage';
+import { ownWords } from '../shared/decision-model';
 import { postViewportPriority } from './geometry';
 import { hasScheduledFilteredHide, restoreFilteredContainer, scheduleFilteredHide } from './dom-state';
 import { currentPostDecision, forgetPostDecision, hasScoresForFilters, isPostIdentityCurrent, postIdentity, rememberPostDecision } from './filter-actions';
@@ -15,9 +16,9 @@ import {
   syncFilterPhrases,
   initModelLoadingListener,
   markPostPending, markPostVerified, getVerificationBar,
-  storeFilteredPost, hidePost,
+  storeFilteredPost, hidePost, reattachManualHide,
   addContextMenuHandler,
-  addBounceButton,
+  syncBounceButton, removeBounceControls,
   handleDOMMutation,
   setupSearchBarHide,
   initDetectorStates,
@@ -160,7 +161,7 @@ import { formatPostForEvaluation } from '../shared/utils';
     const decision = currentPostDecision(adapter, article);
     // A deliberate single reply Bounce remains available while auto filtering
     // is disabled. A new toggle-off action still restores every existing reply.
-    if (!force && decision?.userOverride && decision.shouldHide) return false;
+    if (!force && reattachManualHide(article, decision)) return false;
     const restored = restoreFilteredContainer(adapter.getPostContainer(article), article);
     forgetPostDecision(article);
     removeFilteredPostForArticle(article);
@@ -205,6 +206,14 @@ import { formatPostForEvaluation } from '../shared/utils';
 
   const MAX_STORE_RETRIES = 3;
 
+  // A re-mounted row may still be covered by a first-frame CSS rule while
+  // its worker/cache lookup runs. An unreadable post or a keep must show.
+  function releaseRemount(article: HTMLElement) {
+    if (!adapter.virtualized) return;
+    const url = adapter.getPostUrl(article);
+    if (url) adapter.releaseHiddenPosts?.(hidden => hidden === url);
+  }
+
   // Evaluate a post using the background script
   async function evaluatePost(article: HTMLElement, requirePageScope = false) {
     if (!enabled || replyFilteringIsDisabled(article) || currentPostDecision(adapter, article)?.userOverride) return;
@@ -224,13 +233,14 @@ import { formatPostForEvaluation } from '../shared/utils';
       processedPosts.delete(article);
       return;
     }
-    if (requirePageScope && !adapter.shouldProcessCurrentPage()) {
+    if ((requirePageScope && !adapter.shouldProcessCurrentPage()) || adapter.isOverlayRoute?.()) {
       processedPosts.delete(article);
       return;
     }
 
     // If store returned nothing, defer for MutationObserver to retry
     if (!content) {
+      releaseRemount(article);
       const retries = parseInt(article.dataset.ffStoreRetries || '0', 10);
       if (retries >= MAX_STORE_RETRIES) {
         console.warn('[Bouncer] Store extraction failed after', MAX_STORE_RETRIES, 'retries, skipping post');
@@ -252,8 +262,10 @@ import { formatPostForEvaluation } from '../shared/utils';
     // Clear retry counter on success
     delete article.dataset.ffStoreRetries;
 
-    const hasText = content.text.trim().length > 0;
+    const hasText = adapter.virtualized ? ownWords(content.text) > 0 : content.text.trim().length > 0;
+    if (adapter.virtualized) syncBounceButton(article, { identity, hasWords: hasText });
     if (!hasText) {
+      releaseRemount(article);
       postReasonings.set(article, {
         shouldHide: false,
         reasoning: 'No text to evaluate.'
@@ -292,6 +304,7 @@ import { formatPostForEvaluation } from '../shared/utils';
         return;
       }
 
+      if (!('shouldHide' in response) || !response.shouldHide) releaseRemount(article);
       if ('retry' in response) {
         // Retryable native-service or settings changes —
         // remove from processed so the post is re-evaluated once a model is ready.
@@ -407,6 +420,7 @@ import { formatPostForEvaluation } from '../shared/utils';
       releaseEvaluation(evaluationId);
       if (!isPostIdentityCurrent(adapter, article, identity) || generation !== filterGeneration
           || !enabled || currentPostDecision(adapter, article)?.userOverride) return;
+      releaseRemount(article);
       postReasonings.set(article, {
         shouldHide: false,
         reasoning: `Error evaluating: ${(err instanceof Error) ? err.message : 'Unknown error'}`
@@ -417,6 +431,7 @@ import { formatPostForEvaluation } from '../shared/utils';
 
   // Process a single post - sends it to background for evaluation
   function processPost(article: HTMLElement, forceForYou = false) {
+    if (!article.isConnected || !article.matches(adapter.selectors.post) || adapter.isOverlayRoute?.()) return;
     if (adapter.restoreRecycledPost(article)) resetPostForRecycling(article);
     if (!enabled) return;
     if (!forceForYou && !adapter.shouldProcessCurrentPage()) { console.log('[Bouncer] processPost: skipped (shouldProcessCurrentPage false, path:', window.location.pathname, ')'); return; }
@@ -424,7 +439,7 @@ import { formatPostForEvaluation } from '../shared/utils';
     if (adapter.isMainPost(article)) return;
 
     addContextMenuHandler(article);
-    addBounceButton(article);
+    syncBounceButton(article);
 
     // "Filter replies/comments" toggle: on a permalink page everything
     // below the main post is a reply. The main-timeline filter is
@@ -436,6 +451,10 @@ import { formatPostForEvaluation } from '../shared/utils';
       return;
     }
 
+    if (adapter.virtualized && processedPosts.has(article)
+        && lastProcessedContent.get(article) !== postIdentity(adapter, article)) {
+      resetPostForRecycling(article);
+    }
     if (processedPosts.has(article)) return;
     if (article.dataset.filteredByExtension) return;
 
@@ -446,6 +465,11 @@ import { formatPostForEvaluation } from '../shared/utils';
     const contentKey = postIdentity(adapter, article);
     lastProcessedContent.set(article, contentKey);
 
+    const explicit = adapter.virtualized && currentPostDecision(adapter, article);
+    if (explicit && explicit.userOverride) {
+      reattachManualHide(article, explicit);
+      return;
+    }
     if (forceForYou || adapter.shouldProcessCurrentPage()) {
       evaluatePost(article, !forceForYou).catch(err => console.error('[Bouncer] evaluatePost failed:', err));
     }
@@ -501,20 +525,23 @@ import { formatPostForEvaluation } from '../shared/utils';
     const timeoutId = setTimeout(() => {
       pendingPostReeval.delete(article);
 
-      if (!article.isConnected) return;
+      if (!article.isConnected || !article.matches(adapter.selectors.post)) return;
+      if (adapter.virtualized && (!enabled || !adapter.shouldProcessCurrentPage() || adapter.isMainPost(article))) return;
 
       // Lightweight content key to detect DOM recycling
       const contentKey = postIdentity(adapter, article);
 
       const previousKey = lastProcessedContent.get(article);
       if (previousKey === contentKey) {
+        // The action bar can hydrate after both the text and verdict.
+        if (adapter.virtualized) syncBounceButton(article);
         return;
       }
 
       lastProcessedContent.set(article, contentKey);
       if (currentPostDecision(adapter, article)?.userOverride) return;
       resetPostForRecycling(article);
-      processPost(article, true);
+      processPost(article, !adapter.virtualized);
     }, POST_REEVAL_DELAY);
 
     pendingPostReeval.set(article, timeoutId);
@@ -522,30 +549,75 @@ import { formatPostForEvaluation } from '../shared/utils';
 
   // ==================== Observer ====================
 
+  function suspendVirtualizedFeed() {
+    adapter.releaseHiddenPosts?.(() => true);
+    for (const article of findPosts()) {
+      restoreFilteredContainer(adapter.getPostContainer(article), article);
+      if (pendingPosts.has(article)) markPostVerified(article);
+      processedPosts.delete(article);
+    }
+  }
+
+  let observingPosts = false;
   function observePosts() {
-    const existingPosts = findPosts();
-    console.log('[Bouncer] observePosts: found', existingPosts.length, 'existing posts, shouldProcess:', adapter.shouldProcessCurrentPage());
-    existingPosts.forEach(article => processPost(article));
-
+    if (observingPosts) return;
+    observingPosts = true;
+    let scope = adapter.shouldProcessCurrentPage() ? location.pathname : null;
+    let overlaid = false;
     const observer = new MutationObserver((mutations) => {
-      if (!enabled) return;
-      if (!adapter.shouldProcessCurrentPage()) return;
-      if (getFilteredTabActive()) return;
+      // Overlays temporarily stop discovery, but the underlying feed still
+      // owns its decisions, hidden permalinks and virtualizer measurements.
+      if (adapter.isOverlayRoute?.()) {
+        overlaid = true;
+        return;
+      }
+      if (!enabled && !adapter.hasDeferredRestores) return;
+      const nextScope = adapter.shouldProcessCurrentPage() ? location.pathname : null;
+      if (enabled && adapter.virtualized && nextScope !== scope) {
+        // SPA navigation can reuse both a timeline and the exact same rows.
+        // Rules from Home must not leak onto profiles or the opened post.
+        scope = nextScope;
+        overlaid = false;
+        filterGeneration++;
+        suspendVirtualizedFeed();
+        removeBounceControls();
+        handleDOMMutation();
+        if (scope) processExistingPosts();
+        return;
+      }
+      if (enabled && overlaid && nextScope) {
+        overlaid = false;
+        for (const article of findPosts()) {
+          if (!currentPostDecision(adapter, article)) processPost(article);
+        }
+        return;
+      }
+      const active = enabled && !!nextScope;
+      if ((!active && !adapter.hasDeferredRestores) || (!adapter.virtualized && getFilteredTabActive())) return;
 
+      const mounted = (article: HTMLElement) => active ? processPost(article) : adapter.restoreRecycledPost(article);
       for (const mutation of mutations) {
         const target = mutation.target instanceof Element ? mutation.target : mutation.target.parentElement;
-        const changedArticle = target?.closest<HTMLElement>(adapter.selectors.post);
-        if (changedArticle) schedulePostReeval(changedArticle);
+        // The x-web wrapper and virtualizer row both enclose the article.
+        const changedArticle = mutation.attributeName === 'data-href' || mutation.attributeName === 'data-index'
+          ? target?.querySelector<HTMLElement>(adapter.selectors.post)
+          : target?.closest<HTMLElement>(adapter.selectors.post);
+        if (changedArticle) {
+          if (adapter.virtualized && (adapter.restoreRecycledPost(changedArticle)
+              || (hasScheduledFilteredHide(changedArticle) && !currentPostDecision(adapter, changedArticle)))) {
+            resetPostForRecycling(changedArticle);
+            lastProcessedContent.delete(changedArticle);
+          }
+          if (active) schedulePostReeval(changedArticle);
+        }
         for (const node of mutation.addedNodes) {
           if (node.nodeType !== Node.ELEMENT_NODE) continue;
           const el = node as HTMLElement;
           if (!el.querySelectorAll) continue;
 
-          if (el.matches?.(adapter.selectors.post)) {
-            processPost(el);
-          }
-
-          el.querySelectorAll<HTMLElement>(adapter.selectors.post).forEach(article => processPost(article));
+          if (el.matches?.(adapter.selectors.post)) mounted(el);
+          el.querySelectorAll<HTMLElement>(adapter.selectors.post).forEach(mounted);
+          if (!active) continue;
 
           // Watch for text mutations (DOM recycling detection)
           el.querySelectorAll(adapter.selectors.mutations)
@@ -563,7 +635,7 @@ import { formatPostForEvaluation } from '../shared/utils';
       childList: true,
       characterData: true,
       attributes: true,
-      attributeFilter: ['href'],
+      attributeFilter: adapter.virtualized ? ['href', 'data-href', 'data-index', 'aria-selected'] : ['href'],
       subtree: true
     });
   }
@@ -584,6 +656,8 @@ import { formatPostForEvaluation } from '../shared/utils';
           }
           observePosts();
           processExistingPosts();
+        } else if (adapter.virtualized) {
+          suspendVirtualizedFeed();
         } else {
           findPosts().forEach(article => {
             if (currentPostDecision(adapter, article)?.userOverride) return;
@@ -624,6 +698,7 @@ import { formatPostForEvaluation } from '../shared/utils';
           // page so the user sees the replies they wanted without a
           // reload. We deliberately only touch replies on this page —
           // home-timeline filtering is unaffected by this setting.
+          adapter.releaseHiddenPosts?.(() => true);
           findPosts().forEach(article => {
             if (adapter.isMainPost(article)) return;
             restoreReplyPost(article, true);
@@ -671,6 +746,9 @@ import { formatPostForEvaluation } from '../shared/utils';
       updateTheme();
     });
     themeObserver.observe(document.body, { attributes: true, attributeFilter: ['style', 'class'] });
+    if (adapter.virtualized) {
+      themeObserver.observe(document.documentElement, { attributeFilter: ['style', 'class', 'data-theme'] });
+    }
 
     // Restore BottomBar opacity when clicked
     document.addEventListener('click', (e: MouseEvent) => {
@@ -683,7 +761,7 @@ import { formatPostForEvaluation } from '../shared/utils';
 
     // Fallback recovery: periodically check for posts stuck in pending state
     setInterval(() => {
-      if (!enabled || getFilteredTabActive()) return;
+      if (!enabled || getFilteredTabActive() || adapter.isOverlayRoute?.()) return;
       if (pendingPosts.size === 0) return;
 
       const now = Date.now();

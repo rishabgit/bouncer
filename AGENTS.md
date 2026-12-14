@@ -116,7 +116,19 @@ guidance in `src/shared/filter-guidance.ts`; keep that text in its single export
 constant. The missed-filter action uses a saved filter without model generation.
 
 X-specific selectors, extraction and theme detection live in
-`adapters/twitter/`. UI follows the light, dim and dark themes. Filter phrases
+`adapters/twitter/`. The legacy app uses `data-testid` and Redux. The rewritten
+x-web app marks `<html>` with `data-app-version` and uses Relay. Keep both paths
+limited to Home, permalinks, Explore and Search. Resolve x-web status links,
+headers and text within the owning article. Quoted posts are display data
+only. A missing or invalid Relay result falls back to the post's own DOM text.
+
+On x-web the clickable wrapper's `data-href` and the timestamp's `href` can
+change separately. Ignore a mixed identity. Preserve feed hides under composer
+and media overlays. Hide by permalink across remounts. On unhide, release the
+CSS rule immediately and measure the row at its live index, waiting for its
+next mount if detached. Adjacent virtual rows do not establish a thread.
+
+UI follows the light, dim and dark themes. Filter phrases
 use `storage.local`; filtered snapshots contain HTML, matched phrases, image
 URLs and post URLs. Images are displayed in the UI, never sent to inference.
 Matched categories provide transparency; the classifier produces no free-form

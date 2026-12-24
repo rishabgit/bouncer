@@ -1,6 +1,6 @@
 {
   "name": "bouncer",
-  "version": "2.4.0",
+  "version": "2.4.1",
   "description": "Bouncer - Filter unwanted posts from social media feeds using AI",
   "private": true,
   "type": "module",

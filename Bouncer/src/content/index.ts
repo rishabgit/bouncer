@@ -10,16 +10,13 @@ import { currentPostDecision, forgetPostDecision, hasScoresForFilters, isPostIde
 
 import {
   initUI,
-  getFilteredTabActive,
   updateTheme,
-  injectFilterPhrasesInput, injectBottomFilterBox, injectMobileFilterBox,
+  startPanel, placePanel, initPanelState,
   syncFilterPhrases,
-  initModelLoadingListener,
   markPostPending, markPostVerified, getVerificationBar,
   storeFilteredPost, hidePost, reattachManualHide,
   addContextMenuHandler,
   syncBounceButton, removeBounceControls,
-  handleDOMMutation,
   setupSearchBarHide,
   initDetectorStates,
   updateDetectorState,
@@ -458,8 +455,6 @@ import { formatPostForEvaluation } from '../shared/utils';
     if (processedPosts.has(article)) return;
     if (article.dataset.filteredByExtension) return;
 
-    if (article.closest('.filtered-view-container')) return;
-
     processedPosts.add(article);
 
     const contentKey = postIdentity(adapter, article);
@@ -581,7 +576,7 @@ import { formatPostForEvaluation } from '../shared/utils';
         filterGeneration++;
         suspendVirtualizedFeed();
         removeBounceControls();
-        handleDOMMutation();
+        placePanel();
         if (scope) processExistingPosts();
         return;
       }
@@ -593,7 +588,7 @@ import { formatPostForEvaluation } from '../shared/utils';
         return;
       }
       const active = enabled && !!nextScope;
-      if ((!active && !adapter.hasDeferredRestores) || (!adapter.virtualized && getFilteredTabActive())) return;
+      if (!active && !adapter.hasDeferredRestores) return;
 
       const mounted = (article: HTMLElement) => active ? processPost(article) : adapter.restoreRecycledPost(article);
       for (const mutation of mutations) {
@@ -711,7 +706,7 @@ import { formatPostForEvaluation } from '../shared/utils';
 
   async function init() {
     const [data, filters] = await Promise.all([
-      getStorage(['enabled', 'filterReplies']), getFilterSettings(descriptionsKey),
+      getStorage(['enabled', 'filterReplies', 'panelOpen']), getFilterSettings(descriptionsKey),
     ]);
     if (!settingsChangedDuringInit.has('enabled')) enabled = data.enabled !== false;
     // Fresh profiles filter replies until the setting is explicitly disabled.
@@ -726,16 +721,11 @@ import { formatPostForEvaluation } from '../shared/utils';
       processExistingPosts();
     }
 
-    injectFilterPhrasesInput();
-    injectBottomFilterBox();
-    injectMobileFilterBox();
-
-    initModelLoadingListener();
+    startPanel(data.panelOpen === true);
+    initPanelState();
 
     // Observe for sidebar appearing later or being replaced during SPA navigation
-    const uiObserver = new MutationObserver(() => {
-      handleDOMMutation();
-    });
+    const uiObserver = new MutationObserver(placePanel);
     uiObserver.observe(document.body, { childList: true, subtree: true });
 
     // Hide bouncer sidebar when Twitter's search bar is focused
@@ -761,7 +751,7 @@ import { formatPostForEvaluation } from '../shared/utils';
 
     // Fallback recovery: periodically check for posts stuck in pending state
     setInterval(() => {
-      if (!enabled || getFilteredTabActive() || adapter.isOverlayRoute?.()) return;
+      if (!enabled || adapter.isOverlayRoute?.()) return;
       if (pendingPosts.size === 0) return;
 
       const now = Date.now();

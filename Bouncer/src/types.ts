@@ -269,6 +269,8 @@ export type StrictFiltersKey = `strictFilters_${SiteId}`;
 
 /** Typed schema for chrome.storage.local keys. */
 export type StorageSchema = SettingsBase & {
+  /** Whether the box on X was left open. */
+  panelOpen: boolean;
   nativeModelStatus: LocalModelStatus;
   evaluationCache: Record<string, EvaluationResult>;
   stats: { filtered: number; evaluated: number; totalCost: number };

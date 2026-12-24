@@ -5,8 +5,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import DOMPurify from 'dompurify';
 import type { BackgroundToContentMessage, EvaluationResult, PipelineResponse, PlatformAdapter, PostContent } from '../../src/types.js';
 import { generateCacheKey } from '../../src/shared/utils.js';
-import { FILTER_LABEL_GUIDANCE } from '../../src/shared/filter-guidance.js';
 import { DECISION_MODEL, MAX_ACTIVE_FILTERS, MAX_FILTERS_WARNING } from '../../src/shared/decision-model.js';
+
+const NO_ROOM = 'No room. Remove a filter first.';
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -127,48 +128,71 @@ describe('live content filter actions', () => {
     };
   }
 
+  function openBox(): void {
+    if (!document.querySelector('.bouncer-card.open')) document.querySelector<HTMLElement>('.bouncer-line')!.click();
+  }
+
+  function openFilter(phrase = 'rage'): HTMLElement {
+    openBox();
+    const row = [...document.querySelectorAll<HTMLElement>('.bouncer-filter')].find(element => element.dataset.filter === phrase)!;
+    if (!row.classList.contains('open')) row.querySelector<HTMLElement>('.bouncer-row')!.click();
+    return row;
+  }
+
+  function openHiddenPosts(): void {
+    openBox();
+    if (!document.querySelector('.bouncer-back')) document.querySelector<HTMLElement>('.bouncer-total')!.click();
+  }
+
   function renderRestorePanel(): HTMLButtonElement {
-    const panel = document.createElement('div');
-    panel.className = 'filtered-modal-content';
-    document.body.appendChild(panel);
-    ui.renderFilteredPostsView(panel);
-    return panel.querySelector<HTMLButtonElement>('.slop-restore')!;
+    openHiddenPosts();
+    return document.querySelector<HTMLButtonElement>('.bouncer-restore')!;
   }
 
-  function adoptFilteredCount(): HTMLElement {
-    const count = document.createElement('span');
-    count.className = 'filtered-toggle-count';
-    count.textContent = '(0)';
-    const filterBox = document.createElement('div');
-    filterBox.className = 'filter-phrases-sidebar';
-    filterBox.appendChild(count);
-    document.body.appendChild(filterBox);
-    ui.injectFilterPhrasesInput();
-    return count;
+  function hiddenPost(url: string | null | undefined): HTMLElement | null {
+    return document.querySelector<HTMLElement>(`.bouncer-post[data-key="${url}"]`);
   }
 
-  function fillSnapshots(firstId: number, lastId: number, template: PostContent): void {
+  function hiddenCount(): string {
+    const open = document.querySelector('.bouncer-card.open');
+    return document.querySelector(open ? '.bouncer-total' : '.bouncer-line > span')!.textContent;
+  }
+
+  function submitBounce(): void {
+    document.querySelector('.ff-bounce-form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  }
+
+  function chooseBounce(phrase: string): void {
+    [...document.querySelectorAll<HTMLElement>('.ff-bounce-choice')].find(choice => choice.textContent === phrase)!.click();
+  }
+
+  function bounceError(): string | null | undefined {
+    const error = document.querySelector<HTMLElement>('.ff-bounce-error');
+    return error?.hidden ? '' : error?.textContent;
+  }
+
+  async function fillSnapshots(firstId: number, lastId: number, template: PostContent): Promise<void> {
     for (let id = firstId; id <= lastId; id++) {
       const content = { ...template, text: `Synthetic snapshot ${id}`, postUrl: `https://x.com/synthetic/status/${id}` };
       ui.storeFilteredPost(document.createElement('article'), content, 'Synthetic matched rage', '', 'rage', ['rage']);
     }
+    await flush();
   }
 
   async function prepareRestoreAtCapacity(id = 500) {
     const article = post(String(id));
     await start();
-    const count = adoptFilteredCount();
     const content = adapter.extractPostContent(article);
-    if (id === 500) fillSnapshots(1, 499, content);
+    if (id === 500) await fillSnapshots(1, 499, content);
     await verdict(0, ['rage']);
-    if (id === 1) fillSnapshots(2, 500, content);
+    if (id === 1) await fillSnapshots(2, 500, content);
     renderRestorePanel();
-    const button = document.querySelector<HTMLButtonElement>(`a[href="${content.postUrl}"] .slop-restore`)!;
-    return { article, content, count, button };
+    const button = currentRestoreButton(content);
+    return { article, content, button };
   }
 
   function currentRestoreButton(content: PostContent): HTMLButtonElement {
-    return document.querySelector<HTMLButtonElement>(`a[href="${content.postUrl}"] .slop-restore`)!;
+    return hiddenPost(content.postUrl)!.querySelector<HTMLButtonElement>('.bouncer-restore')!;
   }
 
   beforeEach(() => {
@@ -306,10 +330,8 @@ describe('live content filter actions', () => {
       await start();
       await score(0, [{ label: 'rage', score: parentScore }], initialStrict ? [] : ['rage']);
       await score(1, [{ label: 'rage', score: 0.9 }], ['rage']);
-      const panel = document.createElement('div');
-      document.body.appendChild(panel);
-      ui.renderFilteredPostsView(panel);
-      panel.querySelector<HTMLButtonElement>(`a[href="${reply.dataset.url}"] .slop-restore`)!.click();
+      openHiddenPosts();
+      hiddenPost(reply.dataset.url)!.querySelector<HTMLElement>('.bouncer-restore')!.click();
       await flush();
       const { currentPostDecision } = await import('../../src/content/filter-actions.js');
       expect(currentPostDecision(adapter, reply)).toMatchObject({ shouldHide: false, userOverride: true });
@@ -357,7 +379,7 @@ describe('live content filter actions', () => {
       storage.strictFilters_twitter = ['rage'];
       await start();
       vi.mocked(chrome.storage.local.set).mockClear();
-      await expect(ui.addFilterPhrase('birds')).resolves.toBe(true);
+      await expect(ui.addFilterPhrase('birds')).resolves.toBe('added');
       expect(sendMessage).toHaveBeenCalledWith({ type: 'addFilterPhrase', siteId: 'twitter', phrase: 'birds' });
       expect(storage.strictFilters_twitter).toEqual(['rage']);
       await ui.removeFilterPhrase('birds');
@@ -502,21 +524,9 @@ describe('live content filter actions', () => {
       expect(evaluations).toHaveLength(2);
     });
 
-    it('closes on Escape without moving focus out of a field reached by Tab', async () => {
-      await start();
-      document.querySelector<HTMLButtonElement>('.filter-phrase-inline')!.click();
-      const input = document.querySelector<HTMLInputElement>('.filter-phrases-input')!;
-      input.focus();
-      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-      expect(document.querySelector('.filter-strictness-popover')).toBeNull();
-      expect(document.activeElement).toBe(input);
-    });
   });
 
   describe('strictness corrections', () => {
-    function anchor(phrase = 'rage') {
-      return [...document.querySelectorAll<HTMLButtonElement>('.filter-phrase-inline')].find(button => button.dataset.filterPhrase === phrase)!;
-    }
     async function scored(index: number, probability: number, cached = true) {
       evaluations[index].resolve({ shouldHide: true, matches: ['rage'], reasoning: 'Matched: rage',
         scores: [{ label: 'rage', score: probability }], textSent: 'A synthetic post with several words.', cached });
@@ -578,52 +588,6 @@ describe('live content filter actions', () => {
       expect(evaluations).toHaveLength(1);
     });
 
-    it('counts the selected phrase with present scores, current other levels and the short-post floor', async () => {
-      storage.descriptions_twitter = ['rage', 'other', 'new'];
-      await start();
-      row('1', ['rage', 'other'], [{ label: 'rage', score: 0.5 }, { label: 'other', score: 0.6 }]);
-      row('2', ['other'], [{ label: 'rage', score: 0.1 }, { label: 'other', score: 0.6 }]);
-      row('3', ['rage'], [{ label: 'rage', score: 0.71 }, { label: 'other', score: 0.6 }], 'one two three');
-      row('4', ['rage'], [{ label: 'rage', score: 0.5 }, { label: 'other', score: 0.1 }]);
-      row('5', ['rage'], [{ label: 'rage', score: 0.5 }]);
-      row('6', ['rage'], [{ label: 'other', score: 0.1 }]);
-      row('7', ['rage'], undefined, undefined, true);
-      row('8', ['rage']);
-      row('9', ['rage'], [{ label: 'rage', score: 0.9 }]);
-      anchor().click();
-      const impact = document.querySelector<HTMLElement>('.filter-strictness-impact')!;
-      expect(impact.textContent).toBe('Strict would bring back 3 of 8 hidden posts.');
-      expect(impact.hidden).toBe(false);
-      document.querySelector<HTMLButtonElement>('[data-strictness="strict"]')!.click();
-      await flush();
-      expect(ui.getFilteredPosts().some(post => post.matches?.includes('rage'))).toBe(true);
-      expect(impact.hidden).toBe(true);
-    });
-
-    it('marks the phrase expanded and repositions on scroll without recounting snapshots', async () => {
-      await start();
-      row('1', ['rage'], [{ label: 'rage', score: 0.5 }]);
-      const button = anchor();
-      let left = 120;
-      let bottom = 140;
-      button.getBoundingClientRect = () => ({ left, right: left + 70, top: bottom - 20, bottom, width: 70, height: 20, x: left, y: bottom - 20, toJSON: () => ({}) });
-      button.click();
-      expect(button.getAttribute('aria-expanded')).toBe('true');
-      const popover = document.querySelector<HTMLElement>('.filter-strictness-popover')!;
-      expect(popover.style.left).toBe('120px');
-      expect(popover.style.top).toBe('148px');
-      const iterate = vi.spyOn(ui.getFilteredPosts(), Symbol.iterator);
-      left = 200;
-      bottom = 240;
-      window.dispatchEvent(new Event('scroll'));
-      expect(popover.style.left).toBe('200px');
-      expect(popover.style.top).toBe('248px');
-      expect(iterate).not.toHaveBeenCalled();
-      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
-      expect(button.getAttribute('aria-expanded')).toBe('false');
-      expect(document.activeElement).toBe(button);
-    });
-
     it.each(['standard', 'strict'])('keeps keyboard focus on the %s segment during and after saving', async segment => {
       storage.strictFilters_twitter = segment === 'standard' ? ['rage'] : [];
       await start();
@@ -631,7 +595,7 @@ describe('live content filter actions', () => {
       const original = sendMessage.getMockImplementation()!;
       sendMessage.mockImplementation(message => message.type === 'setFilterStrictness'
         ? saved.promise.then(() => original(message)) : original(message));
-      anchor().click();
+      openFilter();
       const button = document.querySelector<HTMLButtonElement>(`[data-strictness="${segment}"]`)!;
       button.focus();
       button.click();
@@ -645,24 +609,11 @@ describe('live content filter actions', () => {
       expect(document.activeElement).toBe(button);
     });
 
-    it('leaves outside input focus where the user clicked', async () => {
+    it('removes the boxes a previous version left in an open tab', async () => {
+      document.body.innerHTML = '<div class="filter-strictness-popover"></div><div class="filter-phrases-sidebar"></div><div class="bouncer-box old"></div>';
       await start();
-      const button = anchor();
-      button.click();
-      const input = document.querySelector<HTMLInputElement>('.filter-phrases-input')!;
-      input.focus();
-      input.click();
-      expect(document.querySelector('.filter-strictness-popover')).toBeNull();
-      expect(document.activeElement).toBe(input);
-      expect(button.getAttribute('aria-expanded')).toBe('false');
-    });
-
-    it('removes orphaned strictness popovers during reinjection cleanup', async () => {
-      const orphan = document.createElement('div');
-      orphan.className = 'filter-strictness-popover';
-      document.body.appendChild(orphan);
-      await start();
-      expect(orphan.isConnected).toBe(false);
+      expect(document.querySelector('.filter-strictness-popover, .filter-phrases-sidebar, .old')).toBeNull();
+      expect(document.querySelectorAll('.bouncer-box')).toHaveLength(1);
     });
 
     it('preserves pending and errored state when a strictness release needs more evidence', async () => {
@@ -702,11 +653,6 @@ describe('live content filter actions', () => {
   });
 
   describe('per-filter strictness', () => {
-  function phraseButton(phrase = 'rage', container: ParentNode = document): HTMLButtonElement {
-    return [...container.querySelectorAll<HTMLButtonElement>('.filter-phrase-inline')]
-      .find(button => button.dataset.filterPhrase === phrase)!;
-  }
-
   async function scoredVerdict(index: number, scores = [{ label: 'rage', score: 0.5 }], textSent = 'A synthetic post with several words.', cached = true): Promise<void> {
     const { decideMatches } = await import('../../src/shared/decision-model.js');
     const judged = decideMatches(scores, textSent, storage.strictFilters_twitter as string[] | undefined);
@@ -716,91 +662,36 @@ describe('live content filter actions', () => {
     await flush();
   }
 
-  it('opens a keyboard reachable phrase popover and returns focus on Done, Escape and outside click', async () => {
+  it('saves Strict and removal through the worker and keeps focus in the box', async () => {
     await start();
-    const anchor = phraseButton();
-    expect(anchor.tagName).toBe('BUTTON');
-    expect(anchor.tabIndex).toBe(0);
-    expect(anchor.title).toBe('');
-    anchor.click();
-    let popover = document.querySelector<HTMLElement>('.filter-strictness-popover')!;
-    expect(popover.getAttribute('role')).toBe('dialog');
-    expect(popover.querySelector('strong')?.textContent).toBe('rage');
-    expect(popover.querySelector('[role="group"]')?.getAttribute('aria-label')).toBe('Strictness');
-    expect([...popover.querySelectorAll('[data-strictness]')].map(button => [button.textContent, button.getAttribute('aria-pressed')]))
-      .toEqual([['Standard', 'true'], ['Strict', 'false']]);
-    expect(popover.querySelector<HTMLElement>('.filter-strictness-impact')?.hidden).toBe(true);
-    expect(document.activeElement?.textContent).toBe('Standard');
-    popover.querySelector<HTMLButtonElement>('.filter-strictness-actions button:last-child')!.click();
-    expect(document.querySelector('.filter-strictness-popover')).toBeNull();
-    expect(document.activeElement).toBe(anchor);
-    anchor.click();
-    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-    expect(document.querySelector('.filter-strictness-popover')).toBeNull();
-    expect(document.activeElement).toBe(anchor);
-    anchor.click();
-    popover = document.querySelector<HTMLElement>('.filter-strictness-popover')!;
-    popover.querySelector('strong')!.click();
-    expect(popover.isConnected).toBe(true);
-    document.body.click();
-    expect(popover.isConnected).toBe(false);
-    expect(document.activeElement).toBe(anchor);
-  });
-
-  it('persists Strict through the worker, updates every phrase renderer and removes through the existing path', async () => {
-    document.body.innerHTML = '<aside class="absent-sidebar"><div class="absent-content"></div></aside><nav class="absent-nav"></nav>';
-    await start();
-    expect(document.querySelectorAll('.filter-phrase-inline')).toHaveLength(3);
-    const anchor = phraseButton();
-    anchor.click();
-    document.querySelector<HTMLButtonElement>('[data-strictness="strict"]')!.click();
+    const row = openFilter();
+    row.querySelector<HTMLButtonElement>('[data-strictness="strict"]')!.click();
     await flush();
     expect(sendMessage).toHaveBeenCalledWith({ type: 'setFilterStrictness', siteId: 'twitter', phrase: 'rage', strict: true });
     expect(storage.strictFilters_twitter).toEqual(['rage']);
-    expect(document.querySelectorAll('.filter-strict-pill')).toHaveLength(3);
-    expect([...document.querySelectorAll('.filter-phrase-inline')].every(button => button.lastChild?.textContent === 'Strict')).toBe(true);
-    expect(document.querySelector('[data-strictness="strict"]')?.getAttribute('aria-pressed')).toBe('true');
-    expect(document.querySelector<HTMLElement>('.filter-strictness-impact')?.hidden).toBe(true);
-    document.querySelector<HTMLButtonElement>('.filter-strictness-remove')!.click();
+    expect(row.querySelector('[data-strictness="strict"]')?.getAttribute('aria-pressed')).toBe('true');
+    const remove = row.querySelector<HTMLButtonElement>('.bouncer-remove')!;
+    remove.focus();
+    remove.click();
     await flush();
     expect(storage.descriptions_twitter).toEqual([]);
     expect(storage.strictFilters_twitter).toEqual([]);
-    expect(document.querySelector('.filter-strictness-popover')).toBeNull();
-    expect(document.querySelector('.filter-phrase-inline')).toBeNull();
-    expect({ tag: document.activeElement?.tagName, className: document.activeElement?.className })
-      .toEqual({ tag: 'INPUT', className: 'filter-phrases-input' });
+    expect(document.querySelector('.bouncer-filter')).toBeNull();
+    expect(document.activeElement).toBe(document.querySelector('.bouncer-add input'));
   });
 
-  it('keeps Standard and the phrase visible when strictness persistence fails', async () => {
+  it('keeps Standard and says so when strictness or removal cannot be saved', async () => {
     await start();
-    phraseButton().click();
+    const row = openFilter();
     vi.spyOn(console, 'error').mockImplementation(() => {});
-    sendMessage.mockResolvedValueOnce({ success: false, error: 'Synthetic level failure' });
-    document.querySelector<HTMLButtonElement>('[data-strictness="strict"]')!.click();
-    await flush();
-    expect(document.querySelector('[data-strictness="standard"]')?.getAttribute('aria-pressed')).toBe('true');
-    expect(document.querySelector('.filter-strict-pill')).toBeNull();
-    expect(document.querySelector('.filter-strictness-popover')?.textContent).toBe('rageStandardStrictStrict would bring back 0 of 0 hidden posts.Remove filterDone');
-    expect(document.querySelector<HTMLButtonElement>('[data-strictness="strict"]')?.disabled).toBe(false);
-  });
-
-  it('counts only automatic scored posts that every current filter would release, retaining unknown and manual posts in the denominator', async () => {
-    storage.descriptions_twitter = ['rage', 'other'];
-    storage.strictFilters_twitter = ['other'];
-    const articles = Array.from({ length: 6 }, (_, index) => post(String(index)));
-    await start();
-    await scoredVerdict(0, [{ label: 'rage', score: 0.5 }, { label: 'other', score: 0.2 }]);
-    await scoredVerdict(1, [{ label: 'rage', score: 0.9 }, { label: 'other', score: 0.2 }]);
-    await scoredVerdict(2, [{ label: 'rage', score: 0.5 }, { label: 'other', score: 0.8 }]);
-    await scoredVerdict(3, [{ label: 'rage', score: 0.5 }, { label: 'other', score: 0.5 }]);
-    await verdict(4, ['rage']);
-    await ui.bouncePost(articles[5], adapter.extractPostContent(articles[5]), 'rage');
-    phraseButton().click();
-    expect(document.querySelector('.filter-strictness-impact')?.textContent).toBe('Strict would bring back 2 of 6 hidden posts.');
-    expect(document.querySelector<HTMLElement>('.filter-strictness-impact')?.hidden).toBe(false);
-    change('descriptions_twitter', ['rage']);
-    await flush();
-    expect(document.querySelector('.filter-strictness-impact')?.textContent).toBe('Strict would bring back 3 of 6 hidden posts.');
+    for (const control of ['[data-strictness="strict"]', '.bouncer-remove']) {
+      sendMessage.mockResolvedValueOnce({ success: false, error: 'Synthetic failure' });
+      row.querySelector<HTMLButtonElement>(control)!.click();
+      await flush();
+      expect(row.querySelector('[data-strictness="standard"]')?.getAttribute('aria-pressed')).toBe('true');
+      expect(row.querySelector('.bouncer-error')?.textContent).toBe('Couldn’t save');
+      expect(storage.descriptions_twitter).toEqual(['rage']);
+    }
   });
 
   it('rejudges visible and hidden scored posts immediately without another worker evaluation, preserving evidence across repeated switches', async () => {
@@ -856,10 +747,8 @@ describe('live content filter actions', () => {
     await scoredVerdict(0);
     await scoredVerdict(1);
     await ui.bouncePost(bounced, adapter.extractPostContent(bounced), 'rage');
-    const panel = document.createElement('div');
-    document.body.appendChild(panel);
-    ui.renderFilteredPostsView(panel);
-    panel.querySelector<HTMLButtonElement>(`a[href="${restored.dataset.url}"] .slop-restore`)!.click();
+    openHiddenPosts();
+    hiddenPost(restored.dataset.url)!.querySelector<HTMLElement>('.bouncer-restore')!.click();
     await flush();
     change('strictFilters_twitter', ['rage']);
     change('strictFilters_twitter', []);
@@ -906,18 +795,16 @@ describe('live content filter actions', () => {
       }
       return original(message);
     });
-    phraseButton().click();
+    openFilter();
     document.querySelector<HTMLButtonElement>('[data-strictness="strict"]')!.click();
     await flush();
     expect(adapter.getPostContainer(hidden).style.display).toBe('');
-    expect(document.querySelector('.filter-strict-pill')?.textContent).toBe('Strict');
     await scoredVerdict(1, [{ label: 'rage', score: 0.99 }]);
     expect(adapter.getPostContainer(pending).style.display).toBe('');
     storageListeners.forEach(listener => listener({ strictFilters_twitter: { oldValue: ['rage'], newValue: [] } }, 'local'));
     await flush();
     expect(adapter.getPostContainer(hidden).style.display).toBe('');
     expect(document.querySelector('[data-strictness="strict"]')?.getAttribute('aria-pressed')).toBe('true');
-    expect(document.querySelector('.filter-strict-pill')?.textContent).toBe('Strict');
   });
 
   it('rejudges a completed score when its pending saved-level read resolves', async () => {
@@ -937,7 +824,7 @@ describe('live content filter actions', () => {
     expect(adapter.getPostContainer(hidden).style.display).toBe('');
     expect(adapter.getPostContainer(pending).style.display).toBe('none');
     expect(evaluations).toHaveLength(2);
-    expect(document.querySelector('.filter-strict-pill')?.textContent).toBe('Strict');
+    expect(openFilter().querySelector('[data-strictness="strict"]')?.getAttribute('aria-pressed')).toBe('true');
   });
 
   it.each([true, false])('preserves a scored predecessor after failed Bounce with a strict change during persistence=%s', async changesDuringBounce => {
@@ -988,29 +875,21 @@ describe('live content filter actions', () => {
       scores, textSent, model: DECISION_MODEL.id, timestamp, cached, rawResponse: '{"answers":{"f0":{}}}',
     });
     await flush();
-    const panel = document.createElement('div');
-    document.body.appendChild(panel);
-    ui.renderFilteredPostsView(panel);
-    expect(panel.querySelector('.slop-post-text')?.textContent).toBe(textSent);
-    expect(panel.querySelector('.slop-post-reasoning')?.textContent).toBe(birdMatched
-      ? 'Matched: excessive rudeness · 0.70, bird watching · 0.29' : 'Matched: excessive rudeness · 0.70');
-    const details = panel.querySelector<HTMLDetailsElement>('.classification-details')!;
-    expect(details.open).toBe(false);
-    expect(details.closest('a')).toBeNull();
-    expect(details.querySelector('summary')?.textContent).toBe('Details');
-    expect(details.textContent).not.toContain('Matched when score');
-    expect(Array.from(details.querySelectorAll('li'), item => item.textContent)).toEqual([
-      `excessive rudeness · 0.70 · needs ${cutoff.toFixed(2)}${cutoff === 0.7 ? ' · short post' : ''} · Matched`,
-      `spam, scams · 0.09 · needs ${cutoff.toFixed(2)}${cutoff === 0.7 ? ' · short post' : ''} · Not matched`,
-      `bird watching · 0.29 · needs ${cutoff.toFixed(2)}${cutoff === 0.7 ? ' · short post' : ''} · ${birdMatched ? 'Matched' : 'Not matched'}`,
-    ]);
-    expect(details.querySelector('pre')?.textContent).toBe(textSent);
+    openHiddenPosts();
+    const row = document.querySelector<HTMLElement>('.bouncer-post')!;
+    row.querySelector<HTMLElement>('.bouncer-post-toggle')!.click();
+    expect(row.querySelector('.bouncer-text')?.textContent).toBe(textSent);
+    expect(Array.from(row.querySelectorAll('.bouncer-scores .bouncer-name'), name => [name.textContent, name.classList.contains('matched')]))
+      .toEqual([['excessive rudeness', true], ['spam, scams', false], ['bird watching', birdMatched]]);
+    expect(Array.from(row.querySelectorAll('.bouncer-score'), score => score.textContent))
+      .toEqual(['0.70', '0.09', '0.29'].map(score => `${score} / ${cutoff.toFixed(2)}`));
     expect(ui.getFilteredPosts()[0].evaluationText).toBe(textSent);
-    expect(panel.querySelector('.slop-quote-text')?.textContent).toBe('A rude quoted post.');
+    expect(row.querySelector('.bouncer-quote')?.textContent).toContain('A rude quoted post.');
     expect(writeText).not.toHaveBeenCalled();
+    await flush();
     const messagesBeforeCopy = sendMessage.mock.calls.length;
-    details.open = true;
-    details.querySelector<HTMLButtonElement>('.classification-copy')!.click();
+    const copy = [...row.querySelectorAll('button')].find(button => button.textContent === 'Copy details')!;
+    copy.click();
     await flush();
     expect(writeText).toHaveBeenCalledTimes(1);
     expect(JSON.parse(writeText.mock.calls[0][0])).toEqual({
@@ -1019,9 +898,9 @@ describe('live content filter actions', () => {
       scores: [{ ...scores[0], cutoff, strict: false, matched: true }, { ...scores[1], cutoff, strict: false, matched: false }, { ...scores[2], cutoff, strict: false, matched: birdMatched }], classifiedAt: timestamp,
     });
     expect(sendMessage).toHaveBeenCalledTimes(messagesBeforeCopy);
-    expect(details.querySelector('[role="status"]')?.textContent).toBe('Copied');
+    expect(copy.textContent).toBe('Copied');
     await vi.advanceTimersByTimeAsync(1500);
-    expect(details.querySelector('[role="status"]')?.textContent).toBe('');
+    expect(copy.textContent).toBe('Copy details');
     ui.showReasoningPopup(article, 0, 0);
     expect(document.querySelector('.reasoning-details pre')?.textContent).toBe(textSent);
     expect(document.querySelector('.reasoning-details')?.textContent).toContain(`needs ${cutoff.toFixed(2)}`);
@@ -1065,13 +944,12 @@ describe('live content filter actions', () => {
     await start();
     await verdict(0, ['rage']);
     renderRestorePanel();
-    const details = document.querySelector<HTMLDetailsElement>('.classification-details')!;
-    expect(document.querySelector('.slop-post-reasoning')?.textContent).toBe('Matched: rage');
-    expect(details.querySelectorAll('li')).toHaveLength(0);
-    details.open = true;
-    details.querySelector<HTMLButtonElement>('.classification-copy')!.click();
+    const row = document.querySelector<HTMLElement>('.bouncer-post')!;
+    row.querySelector<HTMLElement>('.bouncer-post-toggle')!.click();
+    expect(row.querySelector<HTMLElement>('.bouncer-scores')!.hidden).toBe(true);
+    [...row.querySelectorAll('button')].find(button => button.textContent === 'Copy details')!.click();
     await flush();
-    const fallback = details.querySelector<HTMLTextAreaElement>('textarea')!;
+    const fallback = row.querySelector<HTMLTextAreaElement>('textarea')!;
     expect(fallback.readOnly).toBe(true);
     expect(document.activeElement).toBe(fallback);
     expect(fallback.selectionStart).toBe(0);
@@ -1194,7 +1072,8 @@ describe('live content filter actions', () => {
     await start();
     await verdict(0, ['rage']);
     expect(adapter.getPostContainer(reply).style.display).toBe('none');
-    ui.clearFilteredPosts();
+    await fillSnapshots(3, 503, adapter.extractPostContent(parent));
+    expect(ui.getFilteredPosts().some(entry => entry.post.postUrl === parent.dataset.url)).toBe(false);
 
     await ui.removeFilterPhrase('rage');
     await flush();
@@ -1207,25 +1086,21 @@ describe('live content filter actions', () => {
   it('retains the newest 500 snapshots without changing an evicted live hide or its rule-removal restoration', async () => {
     const original = post('1');
     await start();
-    const count = adoptFilteredCount();
     await verdict(0, ['rage']);
-    fillSnapshots(2, 500, adapter.extractPostContent(original));
-    const panel = document.createElement('div');
-    panel.className = 'filtered-modal-content';
-    document.body.appendChild(panel);
-    ui.renderFilteredPostsView(panel);
-    expect(panel.querySelector('a[href="https://x.com/synthetic/status/1"]')).not.toBeNull();
-    fillSnapshots(501, 502, adapter.extractPostContent(original));
+    await fillSnapshots(2, 500, adapter.extractPostContent(original));
+    openHiddenPosts();
+    expect(hiddenPost('https://x.com/synthetic/status/1')).not.toBeNull();
+    await fillSnapshots(501, 502, adapter.extractPostContent(original));
 
     expect(ui.getFilteredPosts()).toHaveLength(500);
     expect(ui.getFilteredPosts().map(entry => entry.post.postUrl)).toEqual(
       Array.from({ length: 500 }, (_, index) => `https://x.com/synthetic/status/${index + 3}`),
     );
-    expect(count.textContent).toBe('(500)');
-    expect(panel.querySelectorAll('.slop-post-wrapper')).toHaveLength(500);
-    expect(panel.querySelector('a[href="https://x.com/synthetic/status/1"]')).toBeNull();
-    expect(panel.querySelector('a[href="https://x.com/synthetic/status/2"]')).toBeNull();
-    expect(panel.querySelector('a[href="https://x.com/synthetic/status/502"]')).not.toBeNull();
+    expect(hiddenCount()).toBe('500 hidden');
+    expect(document.querySelectorAll('.bouncer-post')).toHaveLength(500);
+    expect(hiddenPost('https://x.com/synthetic/status/1')).toBeNull();
+    expect(hiddenPost('https://x.com/synthetic/status/2')).toBeNull();
+    expect(hiddenPost('https://x.com/synthetic/status/502')).not.toBeNull();
     expect(adapter.getPostContainer(original).style.display).toBe('none');
     expect(adapter.getPostContainer(original).dataset.filteredByExtension).toBe('true');
 
@@ -1234,16 +1109,15 @@ describe('live content filter actions', () => {
     expect(adapter.getPostContainer(original).style.display).toBe('');
     expect(adapter.getPostContainer(original).dataset.filteredByExtension).toBeUndefined();
     expect(ui.getFilteredPosts()).toHaveLength(0);
-    expect(count.textContent).toBe('(0)');
+    expect(hiddenCount()).toBe('0 hidden');
   });
 
   it('readmits evicted dedup keys while duplicates replace snapshots without growth or FIFO eviction', async () => {
     const original = post('1');
     await start();
-    const count = adoptFilteredCount();
     await verdict(0, ['rage']);
     const content = adapter.extractPostContent(original);
-    fillSnapshots(2, 501, content);
+    await fillSnapshots(2, 501, content);
     const oldestSurvivor = ui.getFilteredPosts()[0];
     const duplicate = ui.getFilteredPosts()[298];
     ui.storeFilteredPost(document.createElement('article'), duplicate.post, 'Synthetic refreshed match', '', 'rage', ['rage']);
@@ -1252,14 +1126,14 @@ describe('live content filter actions', () => {
     expect(ui.getFilteredPosts()[0]).toBe(oldestSurvivor);
     expect(ui.getFilteredPosts()[298]).not.toBe(duplicate);
     expect(ui.getFilteredPosts()[298].reasoning).toBe('Synthetic refreshed match');
-    expect(count.textContent).toBe('(500)');
+    expect(hiddenCount()).toBe('500 hidden');
 
     ui.storeFilteredPost(original, content, 'Synthetic readmitted match', '', 'rage', ['rage']);
     expect(ui.getFilteredPosts()).toHaveLength(500);
     expect(ui.getFilteredPosts()[0].post.postUrl).toBe('https://x.com/synthetic/status/3');
     expect(ui.getFilteredPosts().at(-1)?.post.postUrl).toBe(content.postUrl);
     expect(ui.getFilteredPosts().filter(entry => entry.post.postUrl === content.postUrl)).toHaveLength(1);
-    expect(count.textContent).toBe('(500)');
+    expect(hiddenCount()).toBe('500 hidden');
     expect(adapter.getPostContainer(original).style.display).toBe('none');
 
     ui.storeFilteredPost(original, content, 'Synthetic duplicate readmission', '', 'rage', ['rage']);
@@ -1272,9 +1146,8 @@ describe('live content filter actions', () => {
     permalink = true;
     const reply = post('1');
     await start();
-    const count = adoptFilteredCount();
     await verdict(0, ['rage']);
-    fillSnapshots(2, 501, adapter.extractPostContent(reply));
+    await fillSnapshots(2, 501, adapter.extractPostContent(reply));
     expect(ui.getFilteredPosts().some(entry => entry.post.postUrl?.endsWith('/1'))).toBe(false);
 
     change('filterReplies', false);
@@ -1282,21 +1155,21 @@ describe('live content filter actions', () => {
     expect(adapter.getPostContainer(reply).style.display).toBe('');
     expect(adapter.getPostContainer(reply).dataset.filteredByExtension).toBeUndefined();
     expect(ui.getFilteredPosts()).toHaveLength(500);
-    expect(count.textContent).toBe('(500)');
+    expect(hiddenCount()).toBe('500 hidden');
   });
 
   it.each(['success', 'failure', 'rejection'])('keeps a retained Restore visibly pending through unrelated eviction and handles %s', async outcome => {
-    const { article, content, count, button } = await prepareRestoreAtCapacity();
+    const { article, content, button } = await prepareRestoreAtCapacity();
     restoreResponse = deferred();
     button.click();
     await flush();
-    fillSnapshots(501, 501, content);
+    await fillSnapshots(501, 501, content);
     const renderedButton = currentRestoreButton(content);
 
-    expect(renderedButton).not.toBe(button);
-    expect(button.isConnected).toBe(false);
-    expect(renderedButton.disabled).toBe(true);
-    expect(renderedButton.textContent).toBe('Restoring…');
+    // The same button survives the redraw, so focus and a click in progress do too.
+    expect(renderedButton).toBe(button);
+    expect(button.isConnected).toBe(true);
+    expect(renderedButton.getAttribute('aria-disabled')).toBe('true');
     renderedButton.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     await flush();
     expect(sendMessage.mock.calls.filter(([message]) => message.type === 'overrideCacheEntry')).toHaveLength(1);
@@ -1312,15 +1185,15 @@ describe('live content filter actions', () => {
 
     if (outcome !== 'success') {
       const retry = currentRestoreButton(content);
-      expect(retry.disabled).toBe(false);
-      expect(retry.textContent).toBe('Retry Restore');
-      expect(retry.parentElement?.querySelector('[role="alert"]')?.textContent).toContain(`Restore failed: Synthetic retained ${outcome}`);
+      expect(retry.getAttribute('aria-disabled')).toBe('false');
+      expect(retry.textContent).toBe('Retry');
+      expect(retry.parentElement?.querySelector('[role="alert"]')?.textContent).toBe('Failed');
       expect(adapter.getPostContainer(article).style.display).toBe('none');
       expect(ui.getFilteredPosts()).toHaveLength(500);
       restoreResponse = deferred();
       retry.click();
       await flush();
-      expect(retry.disabled).toBe(true);
+      expect(retry.getAttribute('aria-disabled')).toBe('true');
       expect(retry.parentElement?.querySelector('[role="alert"]')?.textContent).toBe('');
       expect(sendMessage.mock.calls.filter(([message]) => message.type === 'overrideCacheEntry')).toHaveLength(2);
       restoreResponse.resolve({ success: true });
@@ -1328,12 +1201,12 @@ describe('live content filter actions', () => {
     }
     expect(adapter.getPostContainer(article).style.display).toBe('');
     expect(ui.getFilteredPosts()).toHaveLength(499);
-    expect(count.textContent).toBe('(499)');
+    expect(hiddenCount()).toBe('499 hidden');
 
     // Completion must not attach the previous operation/error to readmission.
     ui.storeFilteredPost(article, content, 'Synthetic readmitted history', '', 'rage', ['rage']);
-    fillSnapshots(502, 502, content);
-    expect(currentRestoreButton(content).disabled).toBe(false);
+    await fillSnapshots(502, 502, content);
+    expect(currentRestoreButton(content).getAttribute('aria-disabled')).toBe('false');
     expect(currentRestoreButton(content).textContent).toBe('Restore');
     expect(currentRestoreButton(content).parentElement?.querySelector('[role="alert"]')?.textContent).toBe('');
   });
@@ -1344,9 +1217,8 @@ describe('live content filter actions', () => {
     button.click();
     await flush();
     ui.storeFilteredPost(article, content, 'Synthetic automatic refresh', '', 'rage', ['rage']);
-    fillSnapshots(501, 501, content);
-    expect(currentRestoreButton(content).disabled).toBe(true);
-    expect(currentRestoreButton(content).textContent).toBe('Restoring…');
+    await fillSnapshots(501, 501, content);
+    expect(currentRestoreButton(content).getAttribute('aria-disabled')).toBe('true');
     currentRestoreButton(content).dispatchEvent(new MouseEvent('click', { bubbles: true }));
     await flush();
     expect(sendMessage.mock.calls.filter(([message]) => message.type === 'overrideCacheEntry')).toHaveLength(1);
@@ -1354,8 +1226,8 @@ describe('live content filter actions', () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     restoreResponse.resolve({ success: false, error: 'Synthetic duplicate failure' });
     await flush();
-    expect(currentRestoreButton(content).textContent).toBe('Retry Restore');
-    expect(currentRestoreButton(content).parentElement?.querySelector('[role="alert"]')?.textContent).toContain('Synthetic duplicate failure');
+    expect(currentRestoreButton(content).textContent).toBe('Retry');
+    expect(currentRestoreButton(content).parentElement?.querySelector('[role="alert"]')?.textContent).toBe('Failed');
     expect(adapter.getPostContainer(article).style.display).toBe('none');
   });
 
@@ -1367,8 +1239,8 @@ describe('live content filter actions', () => {
     await flush();
     await ui.bouncePost(article, content, 'new phrase');
     await vi.advanceTimersByTimeAsync(300);
-    fillSnapshots(501, 501, content);
-    expect(currentRestoreButton(content).disabled).toBe(false);
+    await fillSnapshots(501, 501, content);
+    expect(currentRestoreButton(content).getAttribute('aria-disabled')).toBe('false');
     expect(currentRestoreButton(content).textContent).toBe('Restore');
     expect(ui.getFilteredPosts().find(entry => entry.post.postUrl === content.postUrl)?.matches).toEqual(['new phrase']);
 
@@ -1378,8 +1250,7 @@ describe('live content filter actions', () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     oldRestore.reject(new Error('Synthetic superseded failure'));
     await flush();
-    expect(currentRestoreButton(content).disabled).toBe(true);
-    expect(currentRestoreButton(content).textContent).toBe('Restoring…');
+    expect(currentRestoreButton(content).getAttribute('aria-disabled')).toBe('true');
     expect(currentRestoreButton(content).parentElement?.querySelector('[role="alert"]')?.textContent).toBe('');
     expect(adapter.getPostContainer(article).style.display).toBe('none');
 
@@ -1393,8 +1264,8 @@ describe('live content filter actions', () => {
     restoreResponse = deferred();
     button.click();
     await flush();
-    fillSnapshots(501, 501, content);
-    expect(document.querySelector(`a[href="${content.postUrl}"] .slop-restore`)).toBeNull();
+    await fillSnapshots(501, 501, content);
+    expect(hiddenPost(content.postUrl)).toBeNull();
     expect(ui.getFilteredPosts().some(entry => entry.post.postUrl === content.postUrl)).toBe(false);
 
     if (outcome === 'success') restoreResponse.resolve({ success: true });
@@ -1404,11 +1275,12 @@ describe('live content filter actions', () => {
       else restoreResponse.reject(new Error('Synthetic evicted rejection'));
     }
     await flush();
-    expect(document.querySelector('.slop-restore-error')?.textContent).toBe('');
+    expect([...document.querySelectorAll('.bouncer-post .bouncer-error')].every(error => !error.textContent)).toBe(true);
     expect(adapter.getPostContainer(article).style.display).toBe(outcome === 'success' ? '' : 'none');
 
     ui.storeFilteredPost(article, content, 'Synthetic readmitted evicted history', '', 'rage', ['rage']);
-    expect(currentRestoreButton(content).disabled).toBe(false);
+    await flush();
+    expect(currentRestoreButton(content).getAttribute('aria-disabled')).toBe('false');
     expect(currentRestoreButton(content).textContent).toBe('Restore');
     expect(currentRestoreButton(content).parentElement?.querySelector('[role="alert"]')?.textContent).toBe('');
   });
@@ -1424,13 +1296,10 @@ describe('live content filter actions', () => {
 
     change('descriptions_twitter', ['spam, scams']);
     await flush();
-    const panel = document.createElement('div');
-    ui.renderFilteredPostsView(panel);
 
     expect(adapter.getPostContainer(article).style.display).toBe('none');
     expect(ui.getFilteredPosts()[0].matches).toEqual(['spam, scams']);
-    expect(Array.from(panel.querySelectorAll('.slop-category-tag'), tag => tag.textContent)).toEqual(['SPAM, SCAMS']);
-    expect(panel.querySelector('.slop-post-reasoning')?.textContent).toBe('Matched: spam, scams');
+    expect(openFilter('spam, scams').querySelectorAll('.bouncer-post')).toHaveLength(1);
     expect(Array.from(document.querySelectorAll('.reasoning-match-chip'), chip => chip.textContent)).toEqual(['spam, scams']);
   });
 
@@ -1597,8 +1466,7 @@ describe('live content filter actions', () => {
     const button = renderRestorePanel();
     button.click();
     await flush();
-    expect(button.textContent).toBe('Restoring…');
-    expect(button.disabled).toBe(true);
+    expect(button.getAttribute('aria-disabled')).toBe('true');
     expect(adapter.getPostContainer(article).style.display).toBe('none');
     expect(ui.getFilteredPosts()[0]).toBe(before);
     vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -1609,9 +1477,9 @@ describe('live content filter actions', () => {
     expect(adapter.getPostContainer(article).style.display).toBe('none');
     expect(ui.getFilteredPosts()[0]).toBe(before);
     expect(ui.getFilteredPosts()[0].userOverride).not.toBe(true);
-    expect(button.textContent).toBe('Retry Restore');
-    expect(button.disabled).toBe(false);
-    expect(document.querySelector('.slop-restore-error')?.textContent).toContain('Restore failed: Synthetic');
+    expect(button.textContent).toBe('Retry');
+    expect(button.getAttribute('aria-disabled')).toBe('false');
+    expect(document.querySelector('.bouncer-post .bouncer-error')?.textContent).toBe('Failed');
   });
 
   it.each(['recycled', 'replaced'])('does not restore a newer chosen hide on a %s article during the durable Restore wait', async mode => {
@@ -1813,7 +1681,6 @@ describe('live content filter actions', () => {
     await vi.advanceTimersByTimeAsync(300);
     expect(sendMessage.mock.calls.some(([message]) => message.type === 'bouncePost')).toBe(false);
     expect(adapter.getPostContainer(article).style.display).toBe('none');
-    expect(button.textContent).toBe('Restoring…');
 
     vi.spyOn(console, 'error').mockImplementation(() => {});
     restoreResponse.resolve({ success, error: success ? undefined : 'Synthetic Restore failure' });
@@ -1821,7 +1688,7 @@ describe('live content filter actions', () => {
     expect(adapter.getPostContainer(article).style.display).toBe(success ? '' : 'none');
     expect(ui.getFilteredPosts()).toHaveLength(success ? 0 : 1);
     if (!success) {
-      expect(button.textContent).toBe('Retry Restore');
+      expect(button.textContent).toBe('Retry');
       change('descriptions_twitter', []);
       await flush();
       expect(adapter.getPostContainer(article).style.display).toBe('');
@@ -2007,7 +1874,7 @@ describe('live content filter actions', () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     firstRestore.resolve({ success: false, error: 'Synthetic first Restore failure' });
     await flush();
-    expect(button.textContent).toBe('Retry Restore');
+    expect(button.textContent).toBe('Retry');
     restoreResponse = deferred();
     button.click();
     await flush();
@@ -2234,23 +2101,34 @@ describe('live content filter actions', () => {
     expect(evaluations).toHaveLength(2);
   });
 
-  it('keeps an eleventh filter draft in the phrase input and shows the count limit', async () => {
+  it('closes the add field at ten filters', async () => {
     storage.descriptions_twitter = Array.from({ length: MAX_ACTIVE_FILTERS }, (_, index) => `saved filter ${index}`);
     await start();
-    const input = document.querySelector<HTMLInputElement>('.filter-phrases-input')!;
+    openBox();
+    expect(document.querySelector<HTMLInputElement>('.bouncer-add input')!.disabled).toBe(true);
+    expect(document.querySelector<HTMLElement>('.bouncer-add .bouncer-muted')).toMatchObject({ textContent: '10 of 10', hidden: false });
+    await expect(ui.addFilterPhrase('posts mocking strangers')).resolves.toBe('full');
+    expect(storage.descriptions_twitter).toHaveLength(MAX_ACTIVE_FILTERS);
+  });
+
+  it('keeps a draft that is too long for the space left', async () => {
+    storage.descriptions_twitter = ['x'.repeat(990)];
+    await start();
+    openBox();
+    const input = document.querySelector<HTMLInputElement>('.bouncer-add input')!;
     input.value = 'posts mocking strangers';
-    input.dispatchEvent(new KeyboardEvent('keypress', { key: 'Enter', bubbles: true }));
+    document.querySelector('.bouncer-add')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     await flush();
     expect(input.value).toBe('posts mocking strangers');
-    expect(document.querySelector('.ff-category-limit-warning')?.textContent).toBe(MAX_FILTERS_WARNING);
-    expect(storage.descriptions_twitter).toHaveLength(MAX_ACTIVE_FILTERS);
-    expect(chrome.storage.local.set).not.toHaveBeenCalled();
+    expect(document.querySelector('.bouncer-add .bouncer-error')?.textContent).toBe(NO_ROOM);
+    expect(storage.descriptions_twitter).toHaveLength(1);
   });
 
   it('keeps the unaccepted pasted phrases when the tenth filter fills the limit', async () => {
     storage.descriptions_twitter = Array.from({ length: MAX_ACTIVE_FILTERS - 1 }, (_, index) => `saved filter ${index}`);
     await start();
-    const input = document.querySelector<HTMLInputElement>('.filter-phrases-input')!;
+    openBox();
+    const input = document.querySelector<HTMLInputElement>('.bouncer-add input')!;
     const paste = new Event('paste', { bubbles: true, cancelable: true });
     Object.defineProperty(paste, 'clipboardData', { value: { getData: () => 'celebrity gossip, posts mocking strangers' } });
     input.dispatchEvent(paste);
@@ -2258,17 +2136,14 @@ describe('live content filter actions', () => {
     expect(input.value).toBe('posts mocking strangers');
     expect(storage.descriptions_twitter).toHaveLength(MAX_ACTIVE_FILTERS);
     expect(storage.descriptions_twitter).toContain('celebrity gossip');
-    expect(document.querySelector('.ff-category-limit-warning')?.textContent).toBe(MAX_FILTERS_WARNING);
+    expect(document.querySelector('.bouncer-add .bouncer-error')?.textContent).toBe(NO_ROOM);
   });
 
-  it('uses plain placeholder examples and omits blank stored filter rows', async () => {
+  it('omits blank stored filter rows', async () => {
     storage.descriptions_twitter = [' ', 'celebrity gossip', '\n'];
     await start();
-    expect([...document.querySelectorAll('.filter-phrase-inline')].map(phrase => phrase.textContent)).toEqual(['celebrity gossip']);
-    expect([...document.querySelectorAll('.filter-placeholder-track span')].map(phrase => phrase.textContent)).toEqual([
-      'posts asking for likes or reposts', 'celebrity gossip', 'crypto price predictions', 'posts mocking strangers',
-      'posts asking for likes or reposts',
-    ]);
+    openBox();
+    expect([...document.querySelectorAll('.bouncer-row .bouncer-name')].map(name => name.textContent)).toEqual(['celebrity gossip']);
   });
 
   it('preserves literal category prefixes and pipes in displayed reasoning', async () => {
@@ -2292,7 +2167,7 @@ describe('live content filter actions', () => {
     const input = document.querySelector<HTMLInputElement>('.ff-bounce-input')!;
     input.value = phrase;
     input.dispatchEvent(new Event('input'));
-    document.querySelector<HTMLButtonElement>('.ff-bounce-confirm')!.click();
+    submitBounce();
     await flush();
     evaluations[0].resolve({ shouldHide: false, reasoning: 'old automatic keep' });
     await vi.advanceTimersByTimeAsync(300);
@@ -2307,7 +2182,7 @@ describe('live content filter actions', () => {
     await flush();
   });
 
-  it('places the Bounce box before focusing its field, without scrolling the feed', async () => {
+  it('places the Bounce menu before focusing it, without scrolling the feed', async () => {
     const article = post('1');
     await start();
     const realFocus = HTMLElement.prototype.focus;
@@ -2319,11 +2194,11 @@ describe('live content filter actions', () => {
     await openBounce(article);
     expect(focus).toHaveBeenCalledExactlyOnceWith({ preventScroll: true });
     expect(placementAtFocus).toBe('fixed');
-    expect(document.activeElement).toBe(document.querySelector('.ff-bounce-input'));
+    expect(document.activeElement).toBe(document.querySelector('.ff-bounce-choice'));
     focus.mockRestore();
   });
 
-  it('keeps an over-limit new label draft and post visible with the existing limit warning', async () => {
+  it('keeps an over-limit new label draft and post visible and says there is no room', async () => {
     storage.descriptions_twitter = ['x'.repeat(1000)];
     const article = post('1');
     await start();
@@ -2332,12 +2207,11 @@ describe('live content filter actions', () => {
     input.value = 'crypto price hype';
     input.dispatchEvent(new Event('input'));
     const calls = sendMessage.mock.calls.length;
-    document.querySelector<HTMLButtonElement>('.ff-bounce-confirm')!.click();
+    submitBounce();
     await vi.advanceTimersByTimeAsync(300);
     expect(input.value).toBe('crypto price hype');
     expect(document.querySelector('.ff-bounce-tooltip')).not.toBeNull();
-    expect(document.querySelector('.ff-bounce-tooltip .ff-category-limit-warning')?.textContent).toContain('too many filter categories');
-    expect(document.querySelector<HTMLButtonElement>('.ff-bounce-confirm')?.disabled).toBe(false);
+    expect(bounceError()).toBe(NO_ROOM);
     expect(adapter.getPostContainer(article).style.display).toBe('');
     expect(ui.getFilteredPosts()).toHaveLength(0);
     expect(sendMessage).toHaveBeenCalledTimes(calls);
@@ -2349,21 +2223,20 @@ describe('live content filter actions', () => {
     await start();
     const original = sendMessage.getMockImplementation()!;
     sendMessage.mockImplementation(async message => message.type === 'bouncePost'
-      ? { success: false, error: 'Filter phrases exceed the 1000-character limit.' } : original(message));
+      ? (change('descriptions_twitter', ['x'.repeat(1000)]), { success: false, error: 'Filter phrases exceed the 1000-character limit.' }) : original(message));
     vi.spyOn(console, 'error').mockImplementation(() => {});
     await openBounce(article);
     const input = document.querySelector<HTMLInputElement>('.ff-bounce-input')!;
     input.value = 'crypto price hype';
     input.dispatchEvent(new Event('input'));
-    document.querySelector<HTMLButtonElement>('.ff-bounce-confirm')!.click();
+    submitBounce();
     await vi.advanceTimersByTimeAsync(300);
     expect(sendMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'bouncePost', phrase: 'crypto price hype' }));
     expect(input.value).toBe('crypto price hype');
     expect(document.querySelector('.ff-bounce-tooltip')).not.toBeNull();
-    expect(document.querySelector('.ff-bounce-tooltip .ff-category-limit-warning')?.textContent).toContain('too many filter categories');
+    expect(bounceError()).toBe(NO_ROOM);
     expect(adapter.getPostContainer(article).style.display).toBe('');
     expect(ui.getFilteredPosts()).toHaveLength(0);
-    expect(storage.descriptions_twitter).toEqual(['rage']);
   });
 
   it('still Bounces an existing duplicate label at full filter capacity', async () => {
@@ -2375,50 +2248,29 @@ describe('live content filter actions', () => {
     const input = document.querySelector<HTMLInputElement>('.ff-bounce-input')!;
     input.value = phrase;
     input.dispatchEvent(new Event('input'));
-    document.querySelector<HTMLButtonElement>('.ff-bounce-confirm')!.click();
+    submitBounce();
     await vi.advanceTimersByTimeAsync(300);
     expect(adapter.getPostContainer(article).style.display).toBe('none');
     expect(document.querySelector('.ff-bounce-tooltip')).toBeNull();
-    expect(document.querySelector('.ff-category-limit-warning')).toBeNull();
     expect(storage.descriptions_twitter).toEqual([phrase]);
     expect(ui.getFilteredPosts()[0].matches).toEqual([phrase]);
     expect(sendMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'bouncePost', phrase }));
   });
 
-  it('keeps an eleventh Bounce label draft visible without submitting a manual decision', async () => {
-    storage.descriptions_twitter = Array.from({ length: MAX_ACTIVE_FILTERS }, (_, index) => `saved filter ${index}`);
-    const article = post('1');
-    await start();
-    await openBounce(article);
-    const input = document.querySelector<HTMLInputElement>('.ff-bounce-input')!;
-    input.value = 'posts mocking strangers';
-    input.dispatchEvent(new Event('input'));
-    const calls = sendMessage.mock.calls.length;
-    document.querySelector<HTMLButtonElement>('.ff-bounce-confirm')!.click();
-    await vi.advanceTimersByTimeAsync(300);
-    expect(input.value).toBe('posts mocking strangers');
-    expect(document.querySelector('.ff-bounce-tooltip .ff-category-limit-warning')?.textContent).toBe(MAX_FILTERS_WARNING);
-    expect(document.querySelector<HTMLButtonElement>('.ff-bounce-confirm')?.disabled).toBe(false);
-    expect(adapter.getPostContainer(article).style.display).toBe('');
-    expect(ui.getFilteredPosts()).toHaveLength(0);
-    expect(sendMessage).toHaveBeenCalledTimes(calls);
-  });
-
-  it('still Bounces an existing saved label when ten filters are active', async () => {
+  it('offers only the saved filters once there are ten', async () => {
     const phrases = Array.from({ length: MAX_ACTIVE_FILTERS }, (_, index) => `saved filter ${index}`);
     storage.descriptions_twitter = phrases;
     const article = post('1');
     await start();
     await openBounce(article);
-    const input = document.querySelector<HTMLInputElement>('.ff-bounce-input')!;
-    input.value = phrases[0];
-    input.dispatchEvent(new Event('input'));
-    document.querySelector<HTMLButtonElement>('.ff-bounce-confirm')!.click();
+    expect(document.querySelector('.ff-bounce-input')).toBeNull();
+    expect([...document.querySelectorAll('.ff-bounce-choice')].map(choice => choice.textContent)).toEqual(phrases);
+    chooseBounce(phrases[4]);
     await vi.advanceTimersByTimeAsync(300);
     expect(adapter.getPostContainer(article).style.display).toBe('none');
     expect(document.querySelector('.ff-bounce-tooltip')).toBeNull();
     expect(storage.descriptions_twitter).toEqual(phrases);
-    expect(ui.getFilteredPosts()[0].matches).toEqual([phrases[0]]);
+    expect(ui.getFilteredPosts()[0].matches).toEqual([phrases[4]]);
   });
 
   it('retains the Bounce draft when the background rejects a newly full filter list', async () => {
@@ -2426,16 +2278,17 @@ describe('live content filter actions', () => {
     await start();
     const original = sendMessage.getMockImplementation()!;
     sendMessage.mockImplementation(async message => message.type === 'bouncePost'
-      ? { success: false, error: MAX_FILTERS_WARNING } : original(message));
+      ? (change('descriptions_twitter', Array.from({ length: MAX_ACTIVE_FILTERS }, (_, index) => `saved filter ${index}`)),
+        { success: false, error: MAX_FILTERS_WARNING }) : original(message));
     vi.spyOn(console, 'error').mockImplementation(() => {});
     await openBounce(article);
     const input = document.querySelector<HTMLInputElement>('.ff-bounce-input')!;
     input.value = 'posts mocking strangers';
     input.dispatchEvent(new Event('input'));
-    document.querySelector<HTMLButtonElement>('.ff-bounce-confirm')!.click();
+    submitBounce();
     await vi.advanceTimersByTimeAsync(300);
     expect(input.value).toBe('posts mocking strangers');
-    expect(document.querySelector('.ff-bounce-tooltip .ff-category-limit-warning')?.textContent).toBe(MAX_FILTERS_WARNING);
+    expect(bounceError()).toBe(NO_ROOM);
     expect(adapter.getPostContainer(article).style.display).toBe('');
     expect(ui.getFilteredPosts()).toHaveLength(0);
   });
@@ -2453,59 +2306,62 @@ describe('live content filter actions', () => {
     expect(ui.getFilteredPosts()[0].matches).toEqual(['rage']);
   });
 
-  it('renders the shared guidance once and leaves a blank-label post visible without model messages', async () => {
+  it('hides on one click of a saved filter, with the likeliest first', async () => {
+    storage.descriptions_twitter = ['rage', 'crypto', 'gossip'];
     const article = post('1');
     await start();
-    const calls = sendMessage.mock.calls.length;
-    await openBounce(article);
-    const input = document.querySelector<HTMLInputElement>('.ff-bounce-input')!;
-    expect(document.querySelectorAll('.filter-label-guidance')).toHaveLength(1);
-    expect(document.querySelector('.filter-label-guidance')?.textContent).toBe(FILTER_LABEL_GUIDANCE);
-    input.value = '   ';
-    input.dispatchEvent(new Event('input'));
-    expect(document.querySelector<HTMLButtonElement>('.ff-bounce-confirm')?.disabled).toBe(true);
-    document.querySelector<HTMLFormElement>('.ff-bounce-form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-    await vi.advanceTimersByTimeAsync(300);
-    expect(adapter.getPostContainer(article).style.display).toBe('');
-    expect(document.querySelector('.ff-bounce-tooltip')).not.toBeNull();
-    expect(sendMessage).toHaveBeenCalledTimes(calls);
-  });
-
-  it('selects a missed saved filter without model messages or a duplicate phrase', async () => {
-    const article = post('1');
-    await start();
-    const calls = sendMessage.mock.calls.length;
-    await openBounce(article);
-    document.querySelector<HTMLButtonElement>('.ff-missed-link')!.click();
+    evaluations[0].resolve({ shouldHide: false, reasoning: 'No match', matches: [], textSent: 'synthetic tweet 1',
+      scores: [{ label: 'rage', score: 0.02 }, { label: 'crypto', score: 0.2 }, { label: 'gossip', score: 0.1 }] });
     await flush();
-    expect(sendMessage).toHaveBeenCalledTimes(calls);
-    const choice = document.querySelector<HTMLButtonElement>('.ff-existing-filter')!;
-    expect(choice.textContent).toBe('rage');
-    choice.click();
-    expect(document.querySelector<HTMLInputElement>('.ff-bounce-input')?.value).toBe('rage');
-    document.querySelector<HTMLButtonElement>('.ff-bounce-confirm')!.click();
+    const calls = sendMessage.mock.calls.length;
+    await openBounce(article);
+    expect([...document.querySelectorAll('.ff-bounce-choice')].map(choice => choice.textContent)).toEqual(['crypto', 'gossip', 'rage']);
+    chooseBounce('gossip');
     await vi.advanceTimersByTimeAsync(300);
     expect(adapter.getPostContainer(article).style.display).toBe('none');
-    expect(storage.descriptions_twitter).toEqual(['rage']);
+    expect(document.querySelector('.ff-bounce-tooltip')).toBeNull();
     expect(sendMessage.mock.calls.slice(calls).map(([message]) => message.type)).toEqual(['bouncePost']);
+    expect(ui.getFilteredPosts()[0].matches).toEqual(['gossip']);
   });
 
-  it.each(['entered label', 'missed saved filter'])('rejects a stale %s submission after X recycles the article', async path => {
+  it('opens from the keyboard, and Escape closes it back onto the button', async () => {
+    const article = post('1');
+    await start();
+    const button = article.querySelector<HTMLElement>('.ff-bounce-button')!;
+    expect(button.tabIndex).toBe(0);
+    button.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    await flush();
+    expect(button.getAttribute('aria-expanded')).toBe('true');
+    expect(document.activeElement).toBe(document.querySelector('.ff-bounce-choice'));
+    document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    expect(document.querySelector('.ff-bounce-tooltip')).toBeNull();
+    expect(button.getAttribute('aria-expanded')).toBe('false');
+    expect(document.activeElement).toBe(button);
+  });
+
+  it('keeps the post and the menu when a Bounce cannot be saved', async () => {
+    const article = post('1');
+    await start();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    bounceResponse = deferred();
+    await openBounce(article);
+    chooseBounce('rage');
+    bounceResponse.resolve({ success: false, error: 'Synthetic write failure' });
+    await vi.advanceTimersByTimeAsync(300);
+    expect(bounceError()).toBe('Couldn’t save. Try again.');
+    expect(adapter.getPostContainer(article).style.display).toBe('');
+    expect(ui.getFilteredPosts()).toHaveLength(0);
+  });
+
+  it.each(['entered label', 'saved filter'])('rejects a stale %s submission after X recycles the article', async path => {
     const article = post('1');
     await start();
     await openBounce(article);
-    if (path === 'missed saved filter') {
-      document.querySelector<HTMLButtonElement>('.ff-missed-link')!.click();
-      await flush();
-      document.querySelector<HTMLButtonElement>('.ff-existing-filter')!.click();
-    } else {
-      const input = document.querySelector<HTMLInputElement>('.ff-bounce-input')!;
-      input.value = 'crypto price hype';
-      input.dispatchEvent(new Event('input'));
-    }
+    const saved = path === 'saved filter';
+    if (!saved) document.querySelector<HTMLInputElement>('.ff-bounce-input')!.value = 'crypto price hype';
     const calls = sendMessage.mock.calls.length;
     recycle(article, '2');
-    document.querySelector<HTMLButtonElement>('.ff-bounce-confirm')!.click();
+    if (saved) chooseBounce('rage'); else submitBounce();
     await vi.advanceTimersByTimeAsync(300);
     expect(sendMessage).toHaveBeenCalledTimes(calls);
     expect(adapter.getPostContainer(article).style.display).toBe('');
@@ -2524,7 +2380,7 @@ describe('live content filter actions', () => {
     const input = document.querySelector<HTMLInputElement>('.ff-bounce-input')!;
     input.value = 'rage';
     input.dispatchEvent(new Event('input'));
-    document.querySelector<HTMLButtonElement>('.ff-bounce-confirm')!.click();
+    submitBounce();
     await vi.advanceTimersByTimeAsync(300);
     notifyRecycling(reply);
     await vi.advanceTimersByTimeAsync(50);
@@ -2536,15 +2392,7 @@ describe('live content filter actions', () => {
   it.each(['inference', 'automatic fade', 'manual fade'])('turning reply filtering off cancels %s and removes panel entries/counts', async stage => {
     permalink = true;
     const reply = post('1');
-    const count = document.createElement('span');
-    count.className = 'filtered-toggle-count';
-    count.textContent = '(0)';
     await start();
-    const filterBox = document.createElement('div');
-    filterBox.className = 'filter-phrases-sidebar';
-    filterBox.appendChild(count);
-    document.body.appendChild(filterBox);
-    ui.injectFilterPhrasesInput();
     if (stage === 'automatic fade') await verdict(0, ['rage'], false);
     if (stage === 'manual fade') await ui.bouncePost(reply, adapter.extractPostContent(reply), 'rage');
     change('filterReplies', false);
@@ -2553,7 +2401,7 @@ describe('live content filter actions', () => {
     expect(adapter.getPostContainer(reply).style.display).toBe('');
     expect(reply.style.opacity).toBe('');
     expect(ui.getFilteredPosts()).toHaveLength(0);
-    expect(count.textContent).toBe('(0)');
+    expect(hiddenCount()).toBe('0 hidden');
     expect(adapter.hidePost).not.toHaveBeenCalled();
   });
 
@@ -2578,26 +2426,79 @@ describe('live content filter actions', () => {
     await openBounce(article);
     expect(document.querySelector<HTMLInputElement>('.ff-bounce-input')?.disabled).toBe(false);
     expect(sendMessage).toHaveBeenCalledTimes(calls);
-    document.querySelector<HTMLButtonElement>('.ff-bounce-cancel')!.click();
-    expect(document.querySelector('.ff-bounce-tooltip')).toBeNull();
   });
 
-  it('shows one native status banner when automatic filtering has phrases and is enabled', async () => {
+  it('says what is wrong on the closed line only while automatic filtering is on', async () => {
     post('1');
     await startReady();
+    const line = () => document.querySelector('.bouncer-line > span')!.textContent;
+    expect(line()).toBe('0 hidden');
     change('nativeModelStatus', { state: 'unavailable', message: '', revision: 91 });
-    await vi.advanceTimersByTimeAsync(20);
-    const banner = document.querySelector<HTMLElement>('.bouncer-model-status')!;
-    expect(banner.classList.contains('visible')).toBe(true);
-    expect(document.querySelectorAll('.bouncer-model-status')).toHaveLength(1);
-    expect(banner.textContent).toContain('Start Llama.app');
+    await flush();
+    expect(line()).toBe('Llama.app is closed');
     change('enabled', false);
-    expect(banner.classList.contains('visible')).toBe(false);
+    await flush();
+    expect(line()).toBe('0 hidden');
     change('enabled', true);
-    await vi.advanceTimersByTimeAsync(20);
-    expect(banner.classList.contains('visible')).toBe(true);
+    await flush();
+    expect(line()).toBe('Llama.app is closed');
     change('descriptions_twitter', []);
-    expect(banner.classList.contains('visible')).toBe(false);
+    await flush();
+    expect(line()).toBe('0 hidden');
+  });
+
+  it('comes back open or closed as it was left, asking for the model status only when open', async () => {
+    storage.panelOpen = true;
+    await start();
+    expect(document.querySelector('.bouncer-card.open')).not.toBeNull();
+    expect(sendMessage).toHaveBeenCalledWith({ type: 'getLocalModelStatus' });
+    document.querySelector<HTMLElement>('.bouncer-line')!.click();
+    await flush();
+    expect(storage.panelOpen).toBe(false);
+  });
+
+  it('starts closed and quiet', async () => {
+    await start();
+    expect(document.querySelector('.bouncer-card.open')).toBeNull();
+    expect(sendMessage).not.toHaveBeenCalledWith({ type: 'getLocalModelStatus' });
+  });
+
+  it('sits in the corner until X shows its column, and leaves pages Bouncer does not filter', async () => {
+    let inScope = true;
+    adapter.shouldProcessCurrentPage = () => inScope;
+    await start();
+    const box = document.querySelector('.bouncer-box')!;
+    expect(box.parentElement).toBe(document.body);
+    expect(box.classList.contains('bouncer-box--corner')).toBe(true);
+    document.body.insertAdjacentHTML('beforeend', '<aside class="absent-sidebar"><div class="absent-content"></div></aside>');
+    ui.placePanel();
+    expect(box.closest('.absent-content')).not.toBeNull();
+    expect(box.classList.contains('bouncer-box--corner')).toBe(false);
+    inScope = false;
+    ui.placePanel();
+    expect(document.querySelector('.bouncer-box, .bouncer-box-spacer')).toBeNull();
+    inScope = true;
+    ui.placePanel();
+    expect(document.querySelectorAll('.bouncer-box')).toHaveLength(1);
+  });
+
+  it('waits for X to draw its column on a wide window', async () => {
+    vi.stubGlobal('innerWidth', 1280);
+    await start();
+    expect(document.querySelector('.bouncer-box')).toBeNull();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(document.querySelector('.bouncer-box--corner')).not.toBeNull();
+  });
+
+  it('turns reply filtering off from the box', async () => {
+    await start();
+    openBox();
+    const replies = document.querySelector<HTMLElement>('.bouncer-switch')!;
+    expect(replies.getAttribute('aria-checked')).toBe('true');
+    replies.click();
+    await flush();
+    expect(storage.filterReplies).toBe(false);
+    expect(replies.getAttribute('aria-checked')).toBe('false');
   });
 
   it('does not submit a reply after its setting changes during store extraction', async () => {
@@ -2613,22 +2514,13 @@ describe('live content filter actions', () => {
     expect(adapter.getPostContainer(reply).style.display).toBe('');
   });
 
-  it('does not revive an old warning animation after Llama.app is ready', async () => {
-    post('1');
-    await startReady();
-    change('nativeModelStatus', { state: 'unavailable', message: '', revision: 91 });
-    change('nativeModelStatus', { state: 'ready', message: '', revision: 92 });
-    await vi.advanceTimersByTimeAsync(20);
-    expect(document.querySelector('.bouncer-model-status')?.classList.contains('visible')).toBe(false);
-  });
-
-  it('keeps the native status banner quiet when stored filters contain only whitespace', async () => {
+  it('keeps the closed line quiet when stored filters contain only whitespace', async () => {
     storage.descriptions_twitter = [' ', '\n'];
     storage.nativeModelStatus = { state: 'unavailable', message: '', revision: 1 };
     post('1');
     await start();
     await vi.advanceTimersByTimeAsync(20);
-    expect(document.querySelector('.bouncer-model-status')?.classList.contains('visible')).not.toBe(true);
+    expect(document.querySelector('.bouncer-line > span')?.textContent).toBe('0 hidden');
   });
 
 });

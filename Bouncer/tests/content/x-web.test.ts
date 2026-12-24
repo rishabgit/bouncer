@@ -96,8 +96,18 @@ async function hideFirst() {
 }
 
 function restore() {
-  ui.toggleFilteredTab(true);
-  document.querySelector<HTMLButtonElement>('.slop-restore')!.click();
+  openHiddenPosts();
+  document.querySelector<HTMLButtonElement>('.bouncer-restore')!.click();
+}
+
+function openHiddenPosts() {
+  if (!document.querySelector('.bouncer-card.open')) document.querySelector<HTMLElement>('.bouncer-line')!.click();
+  if (!document.querySelector('.bouncer-back')) document.querySelector<HTMLElement>('.bouncer-total')!.click();
+}
+
+function submitBounce(phrase: string) {
+  document.querySelector<HTMLInputElement>('.ff-bounce-input')!.value = phrase;
+  document.querySelector('.ff-bounce-form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
 }
 
 beforeAll(() => {
@@ -220,7 +230,7 @@ describe('X app and layout selection', () => {
     document.querySelector('main')!.insertAdjacentHTML('afterbegin', search);
     if (!late) column.insertAdjacentHTML('afterbegin', search);
     await start();
-    const box = column.querySelector('.filter-phrases-sidebar')!;
+    const box = column.querySelector('.bouncer-box')!;
     expect(box).toBeTruthy();
     if (late) {
       expect(column.firstElementChild).toBe(box);
@@ -228,8 +238,8 @@ describe('X app and layout selection', () => {
       await flush();
     }
     expect(column.querySelector('.sticky')!.nextElementSibling).toBe(box);
-    expect(column.querySelectorAll('.filter-phrases-sidebar')).toHaveLength(1);
-    expect(column.querySelector('.filter-phrases-sidebar-spacer')).toBeNull();
+    expect(column.querySelectorAll('.bouncer-box')).toHaveLength(1);
+    expect(column.querySelector('.bouncer-box-spacer')).toBeNull();
   });
 
   it('waits for a late Home tablist and drops Home hides on an out-of-scope SPA navigation', async () => {
@@ -246,7 +256,7 @@ describe('X app and layout selection', () => {
     await flush();
     expect(evaluations).toHaveLength(1);
     expect(getComputedStyle(row).display).not.toBe('none');
-    expect(document.querySelector('.filter-phrases-sidebar')).toBeNull();
+    expect(document.querySelector('.bouncer-box')).toBeNull();
   });
 
   it.each(['/compose/post', '/writer/status/2/photo/1', '/writer/status/2/video/1'])('keeps Home hides and decisions through %s', async route => {
@@ -289,13 +299,9 @@ describe('X app and layout selection', () => {
     await start();
     const button = row.querySelector<HTMLElement>('.ff-bounce-button')!;
     button.click();
-    const input = document.querySelector<HTMLInputElement>('.ff-bounce-input')!;
-    input.value = 'hype';
-    input.dispatchEvent(new Event('input'));
-    const confirm = document.querySelector<HTMLButtonElement>('.ff-bounce-confirm')!;
     history.replaceState({}, '', '/writer');
     // Submit before the observer gets a chance to discard the old controls.
-    confirm.click();
+    submitBounce('hype');
     row.querySelector('a')!.textContent = '1m';
     await flush(60);
     expect(row.querySelector('.ff-bounce-button')).toBeNull();
@@ -334,10 +340,7 @@ describe('x-web decisions and row ownership', () => {
     expect(document.querySelectorAll('li .ff-bounce-button')).toHaveLength(2);
     expect(document.querySelector('[data-slot] .ff-bounce-button')).toBeNull();
     row.querySelector<HTMLElement>('[role="group"] [data-engagement-action="share"] + .ff-bounce-button')!.click();
-    const input = document.querySelector<HTMLInputElement>('.ff-bounce-input')!;
-    input.value = 'hype';
-    input.dispatchEvent(new Event('input'));
-    document.querySelector<HTMLButtonElement>('.ff-bounce-confirm')!.click();
+    submitBounce('hype');
     await flush(350);
     expect(chrome.runtime.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'bouncePost', post: own, phrase: 'hype' }));
     evaluations[0].finish(keep);
@@ -409,12 +412,9 @@ describe('x-web decisions and row ownership', () => {
     relayPost(row, '');
     await start();
     row.querySelector<HTMLElement>('.ff-bounce-button')!.click();
-    const input = document.querySelector<HTMLInputElement>('.ff-bounce-input')!;
     const error = document.querySelector<HTMLElement>('.ff-bounce-error')!;
-    input.value = 'hype';
-    input.dispatchEvent(new Event('input'));
     vi.spyOn(console, 'error').mockImplementation(() => {});
-    document.querySelector<HTMLButtonElement>('.ff-bounce-confirm')!.click();
+    submitBounce('hype');
     await flush(100);
     expect(row.querySelector('.ff-bounce-button')).toBeNull();
     expect(document.querySelector('.ff-bounce-tooltip')).toBeNull();
@@ -645,8 +645,8 @@ describe('x-web decisions and row ownership', () => {
     await flush();
     expect(resizeItem).toHaveBeenLastCalledWith(0, 0);
     resizeItem.mockClear();
-    ui.toggleFilteredTab(true);
-    document.querySelector<HTMLButtonElement>('a[href$="/status/1"] .slop-restore')!.click();
+    openHiddenPosts();
+    document.querySelector<HTMLButtonElement>('.bouncer-post[data-key$="/status/1"] .bouncer-restore')!.click();
     await flush();
     expect(resizeItem).not.toHaveBeenCalled();
     expect(getComputedStyle(row).display).toBe('none');
@@ -676,7 +676,7 @@ describe('x-web decisions and row ownership', () => {
     expect(getComputedStyle(row).display).toBe('none');
     expect(document.head.textContent).toContain('/writer/status/1');
     saved = Promise.resolve({ success: true });
-    document.querySelector<HTMLButtonElement>('.slop-restore')!.click();
+    document.querySelector<HTMLButtonElement>('.bouncer-restore')!.click();
     await flush();
     expect(getComputedStyle(row).display).not.toBe('none');
   });
@@ -694,9 +694,9 @@ describe('x-web decisions and row ownership', () => {
     await flush();
     expect(getComputedStyle(fresh).display).toBe('none');
     expect(ui.getFilteredPosts()).toHaveLength(1);
-    const retry = document.querySelector<HTMLButtonElement>('.slop-restore')!;
-    expect(retry.textContent).toBe('Retry Restore');
-    expect(retry.disabled).toBe(false);
+    const retry = document.querySelector<HTMLButtonElement>('.bouncer-restore')!;
+    expect(retry.textContent).toBe('Retry');
+    expect(retry.getAttribute('aria-disabled')).toBe('false');
     evaluations[1].finish(hidden);
     await flush();
     expect(getComputedStyle(fresh).display).toBe('none');

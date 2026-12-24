@@ -111,9 +111,8 @@ inference fence.
 ### Feed, decisions and storage
 
 Filters are local phrases. Sharing, shared imports and generated phrase
-suggestions are outside this fork. Bounce asks for a label with the
-guidance in `src/shared/filter-guidance.ts`; keep that text in its single exported
-constant. The missed-filter action uses a saved filter without model generation.
+suggestions are outside this fork. Bounce offers the saved filters, ordered by
+that post's stored scores, and a field for a new one. It never asks the model.
 
 X-specific selectors, extraction and theme detection live in
 `adapters/twitter/`. The legacy app uses `data-testid` and Redux. The rewritten
@@ -127,6 +126,13 @@ change separately. Ignore a mixed identity. Preserve feed hides under composer
 and media overlays. Hide by permalink across remounts. On unhide, release the
 CSS rule immediately and measure the row at its live index, waiting for its
 next mount if detached. Adjacent virtual rows do not establish a thread.
+
+All controls on X live in one box (`src/content/panel.ts`) and the Bounce menu
+(`src/content/bounce-menu.ts`). The box is a single line under X's search box
+that unfolds in place, or a corner tab when X shows no right column. Keep its
+text minimal. It redraws by updating existing rows, so focus, drafts and clicks
+survive. `panelOpen` remembers whether it was left open; what is unfolded inside
+resets. The toolbar popup holds settings and setup help.
 
 UI follows the light, dim and dark themes. Filter phrases
 use `storage.local`; filtered snapshots contain HTML, matched phrases, image
@@ -150,7 +156,7 @@ retain an automatic hide; removed or unknown matches restore and re-evaluate it.
 Live manual decisions remain separate. Do not introduce another durable override
 store.
 
-The filtered panel retains the newest 500 snapshots. Eviction releases panel
+The box retains the newest 500 snapshots. Eviction releases panel
 rows and deduplication keys without restoring live posts or erasing weakly held
 identity/decision metadata. Automatic cache writes share a bounded three-second
 window; explicit decisions and cache clears write immediately in order. Worker

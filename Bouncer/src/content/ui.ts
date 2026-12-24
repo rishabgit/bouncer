@@ -1,13 +1,13 @@
-// All UI injection, modals, alerts, theming, filter phrase management
+// Bouncer's controls on X: the panel's placement and data, Bounce, Restore, theming
 
-import { asyncHandler } from '../shared/async';
 import { escapeHtml, formatPostForEvaluation, parseHTML } from '../shared/utils';
-import { FILTER_LABEL_GUIDANCE } from '../shared/filter-guidance';
-import { decideMatches, ownWords, MAX_ACTIVE_FILTERS, MAX_FILTERS_CHARACTERS, MAX_FILTERS_WARNING } from '../shared/decision-model';
+import { decideMatches, ownWords, MAX_ACTIVE_FILTERS, MAX_FILTERS_CHARACTERS } from '../shared/decision-model';
 import type { ClassificationDetails, ContentUIDeps, FilteredPost, PostContent, LocalModelStatus } from '../types';
+import { createBounceMenu } from './bounce-menu';
 import { createClassificationDetails } from './classification-details';
-import { localModelStatusView, normalizeLocalModelStatus } from '../shared/engine-status-view';
-import { getStorage, getDescriptions } from '../shared/storage';
+import { createPanel, NO_ROOM, ropeIcon, type AddOutcome, type Panel } from './panel';
+import { normalizeLocalModelStatus } from '../shared/engine-status-view';
+import { getStorage, getDescriptions, setStorage } from '../shared/storage';
 import {
   tooltipContentMaxHeight,
   tooltipHorizontalPosition,
@@ -26,15 +26,11 @@ let _deps: ContentUIDeps;
 export function initUI(deps: ContentUIDeps) {
   _deps = deps;
 
-  // Reinjection on an already-loaded tab must not leave duplicate UI. The new injection has a
-  // fresh module scope, so its filter-container variables are null and the
-  // injection guards think no box exists — resulting in duplicate UI.
-  // Proactively remove any leftover boxes from a prior injection.
-  const stale = document.querySelectorAll(
-    '.filter-phrases-sidebar, .filter-phrases-bottom, .filter-phrases-mobile, .filter-strictness-popover'
-  );
-  console.log('[Bouncer] initUI: clearing', stale.length, 'stale filter box(es) from prior injection');
-  stale.forEach((el) => el.remove());
+  // An extension reload injects this script again into an open tab. Remove the
+  // boxes the previous version left; its script can no longer reach the worker.
+  document.querySelectorAll(
+    '.bouncer-box, .bouncer-box-spacer, .filter-phrases-sidebar, .filter-phrases-sidebar-spacer, .filter-phrases-bottom, .filter-phrases-mobile, .filter-strictness-popover, .bouncer-model-status'
+  ).forEach(el => el.remove());
 
   // Register the single page-wide tooltip-dismissal listener (replaces a
   // per-post capture-phase listener that used to accumulate with each post).
@@ -55,9 +51,9 @@ interface RestoreStatus {
 // Status contains no DOM nodes or snapshot references. It survives row
 // replacement only while the corresponding snapshot remains retained.
 const filteredRestoreStatuses = new WeakMap<FilteredPost, RestoreStatus>();
-const renderedFilteredSnapshots = new WeakMap<HTMLElement, FilteredPost>();
 let reconciledFilterPhrases: string[] | undefined;
 let strictFilterPhrases: readonly string[] = [];
+let savedFilterPhrases: readonly string[] = [];
 let phraseSyncRead = 0;
 
 export function getStrictFilterPhrases(): readonly string[] { return strictFilterPhrases; }
@@ -120,15 +116,7 @@ async function settledPostDecision(decision: LivePostDecision | undefined, reaso
   return { reasoning };
 }
 
-let filteredTabActive = false;
-let filteredModalBackdrop: HTMLElement | null = null;
-let filteredViewContainer: HTMLElement | null = null;
-let filterPhrasesContainer: HTMLElement | null = null;
-let bottomFilterContainer: HTMLElement | null = null;
-let mobileFilterContainer: HTMLElement | null = null;
-let bottomFilterExpanded = true;
-let settingsModal: HTMLElement | null = null;
-
+let panel: Panel | null = null;
 
 let activePopup: HTMLElement | null = null;
 let activePopupArticle: HTMLElement | null = null;
@@ -145,58 +133,9 @@ function removeBounceTooltip(tooltip: Element): void {
   tooltip.remove();
 }
 
-// Track previous count for animation
-let previousFilteredCount = 0;
-
-// Feed-level model-status indicator (bottom-left, theme-aware): one state-driven
-// element shown when the local model isn't ready to classify. See updateModelStatusIndicator.
-let modelStatusEl: HTMLElement | null = null;
-let modelStatusDismissed: string | null = null; // derived state the user dismissed
-
-// ==================== Update Banner ====================
-
-// ==================== Placeholder animation ====================
-
-const PLACEHOLDER_PHRASES = ['posts asking for likes or reposts', 'celebrity gossip', 'crypto price predictions', 'posts mocking strangers'];
-const PLACEHOLDER_DURATION = 10; // seconds for full cycle
-
-// Build placeholder HTML and inject dynamic keyframes once
-const placeholderItemsHTML = [...PLACEHOLDER_PHRASES, PLACEHOLDER_PHRASES[0]]
-  .map(p => `<span>${p}</span>`).join('');
-const placeholderHTML = `<span class="filter-input-wrapper"><input type="text" class="filter-phrases-input"><span class="filter-placeholder-cycle" aria-hidden="true"><span class="filter-placeholder-track">${placeholderItemsHTML}</span></span></span>`;
-
-function injectPlaceholderKeyframes() {
-  const n = PLACEHOLDER_PHRASES.length;
-  const step = 100 / n;
-  const holdPct = 0.8; // fraction of each step spent holding
-  const frames: string[] = [];
-  for (let i = 0; i < n; i++) {
-    const start = step * i;
-    const holdEnd = start + step * holdPct;
-    frames.push(`${start}%, ${holdEnd}% { transform: translateY(calc(-1.2em * ${i})); }`);
-  }
-  frames.push(`100% { transform: translateY(calc(-1.2em * ${n})); }`);
-  const style = document.createElement('style');
-  const duration = (PLACEHOLDER_DURATION / 5) * n; // scale with phrase count
-  style.textContent = `
-    @keyframes ff-placeholder-scroll { ${frames.join(' ')} }
-    .filter-placeholder-track { animation-duration: ${duration}s; }
-  `;
-  document.head.appendChild(style);
-}
-
-// Inject keyframes on load
-injectPlaceholderKeyframes();
-
-
-
-// X-style horizontal ellipsis icon used by the settings button on the actions row.
-const settingsIconSVG = '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><g><path d="M3 12c0-1.1.9-2 2-2s2 .9 2 2-.9 2-2 2-2-.9-2-2zm9 2c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm7 0c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2z"></path></g></svg>';
-
 // ==================== State Accessors ====================
 
 export function getFilteredPosts() { return filteredPosts; }
-export function getFilteredTabActive() { return filteredTabActive; }
 
 // ==================== Filtered Posts ====================
 
@@ -204,12 +143,7 @@ export function clearFilteredPosts() {
   filteredPosts.forEach(post => filteredRestoreStatuses.delete(post));
   filteredPosts.length = 0;
   filteredPostKeys.clear();
-  updateFilteredTabCount();
-  // Re-render filtered view if it's currently showing
-  if (filteredTabActive && filteredViewContainer) {
-    const content = filteredViewContainer.querySelector('.filtered-modal-content');
-    if (content) renderFilteredPostsView(content);
-  }
+  panel?.refresh();
 }
 
 function filteredPostKey(post: FilteredPost): string {
@@ -246,33 +180,6 @@ export function reattachManualHide(article: HTMLElement, decision?: ExplicitPost
   return true;
 }
 
-function applyRestoreStatus(button: HTMLButtonElement, errorEl: HTMLElement, status?: RestoreStatus): void {
-  button.disabled = status?.pending ?? false;
-  button.textContent = status?.pending ? 'Restoring…' : status?.error ? 'Retry Restore' : 'Restore';
-  errorEl.textContent = status?.error || '';
-}
-
-function refreshRestoreControls(status?: RestoreStatus): void {
-  const rows = document.querySelectorAll<HTMLElement>('.slop-post-wrapper');
-  if (!rows.length) return;
-  const retained = new Map(filteredPosts.map(post => [filteredPostKey(post), post]));
-  rows.forEach(row => {
-    const rendered = renderedFilteredSnapshots.get(row);
-    const post = rendered ? retained.get(filteredPostKey(rendered)) : undefined;
-    const currentStatus = post ? filteredRestoreStatuses.get(post) : undefined;
-    if (status && currentStatus !== status) return;
-    const button = row.querySelector<HTMLButtonElement>('.slop-restore');
-    const errorEl = row.querySelector<HTMLElement>('.slop-restore-error');
-    if (button && errorEl) applyRestoreStatus(button, errorEl, currentStatus);
-  });
-}
-
-function refreshFilteredPostsView(): void {
-  updateFilteredTabCount();
-  const containers = document.querySelectorAll('.filtered-modal-content');
-  containers.forEach(renderFilteredPostsView);
-}
-
 export function removeFilteredPostForArticle(article: HTMLElement, refresh = true): void {
   const content = _deps.extractPostContent(article);
   const key = filteredKeyByArticle.get(article)
@@ -286,7 +193,7 @@ export function removeFilteredPostForArticle(article: HTMLElement, refresh = tru
   // Bulk edits release once after all live and detached decisions settle.
   if (refresh) _deps.adapter.releaseHiddenPosts?.(url => url === key);
   filteredKeyByArticle.delete(article);
-  if (index !== -1 && refresh) refreshFilteredPostsView();
+  if (index !== -1 && refresh) panel?.refresh();
 }
 
 export function resetPostForRecycling(article: HTMLElement): void {
@@ -379,7 +286,7 @@ export function reconcileFilterChanges(phrases: string[], processRestoredPosts =
     }
   }
   releaseUnmatchedPermalinks(posts);
-  refreshFilteredPostsView();
+  panel?.refresh();
   if (shouldProcessRestoredPosts && processRestoredPosts) _deps.processExistingPosts();
 }
 
@@ -451,8 +358,7 @@ export function reconcileFilterStrictness(phrases: string[], strictPhrases: read
     }
   }
   releaseUnmatchedPermalinks(posts);
-  refreshFilteredPostsView();
-  refreshPhrasePopover();
+  panel?.refresh();
   syncFilterPhrases();
 }
 
@@ -460,14 +366,6 @@ export function reconcileFilterStrictness(phrases: string[], strictPhrases: read
 
 export function updateTheme() {
   const theme = _deps.adapter.getThemeMode();
-  const elements = [filterPhrasesContainer, filteredViewContainer, bottomFilterContainer, mobileFilterContainer].filter(Boolean) as Element[];
-
-  for (const el of elements) {
-    el.classList.remove('light-mode', 'dim-mode', 'dark-mode');
-    el.classList.add(`${theme}-mode`);
-  }
-
-  // Also update the document element for CSS selectors that need it
   const root = document.documentElement.classList;
   if (!root.contains(`twitter-${theme}`)) {
     root.remove('twitter-light', 'twitter-dim', 'twitter-dark');
@@ -475,61 +373,19 @@ export function updateTheme() {
   }
 }
 
-// ==================== Sidebar Filter ====================
-
-function updateSidebarFilterVisibility() {
-  if (!filterPhrasesContainer || !filterPhrasesContainer.isConnected) return;
-
-  if (!_deps.adapter.shouldProcessCurrentPage()) {
-    filterPhrasesContainer.remove();
-    filterPhrasesContainer = null;
-  } else if (_deps.adapter.positionSidebarBox) {
-    // The sticky search wrapper can arrive or move after the initial render.
-    const column = document.querySelector(_deps.adapter.selectors.sidebarContent);
-    if (column) _deps.adapter.positionSidebarBox(filterPhrasesContainer, column);
-  }
-}
-
-function buildFilterContainerHTML(): string {
-  return `
-    <div class="filter-phrases-container">
-      <div class="filter-phrases-title-row">
-        <span class="filter-phrases-box-name">Bouncer</span>
-      </div>
-      <div class="filter-phrases-header">
-        <span class="filter-phrases-label">Filter out</span>
-        <span class="filter-phrases-list"></span>
-        <span class="filter-phrases-and-input">
-          <span class="filter-phrases-and">and</span>
-          ${placeholderHTML}
-        </span>
-      </div>
-      <div class="filter-phrases-actions">
-        <div class="filter-phrases-actions-left">
-          <button class="filtered-toggle-btn">
-            <span class="filtered-toggle-text">View filtered</span>
-            <span class="filtered-toggle-count">(0)</span>
-          </button>
-        </div>
-        <div class="filter-phrases-actions-right">
-          <button class="filter-settings-btn" type="button" aria-label="Settings">${settingsIconSVG}</button>
-        </div>
-      </div>
-    </div>
-  `;
-}
+// ==================== Panel Placement ====================
 
 // Mirrors Twitter's fixed search-bar pattern. The filter box is `position: fixed`
 // so it doesn't scroll with the page; we set width/left inline to match the
 // sidebar wrapper, and add a sibling spacer whose height tracks the filter box
 // so flow content (Premium, News) doesn't slide under us at scroll=0.
-function setupFixedInWrapper(filterBox: HTMLElement, wrapper: HTMLElement): void {
+function setupFixedInWrapper(filterBox: HTMLElement, wrapper: HTMLElement): () => void {
   const spacer = document.createElement('div');
-  spacer.className = 'filter-phrases-sidebar-spacer';
+  spacer.className = 'bouncer-box-spacer';
   spacer.setAttribute('aria-hidden', 'true');
   filterBox.after(spacer);
 
-  // Spacer is box height + a small gap. On Home, Twitter's search-bar
+  // Spacer is box height + the 16px X leaves between cards. On Home, Twitter's search-bar
   // placeholder sits in flow above the box and absorbs the area between the
   // viewport top and the box's `top: 70px`; on Explore there's no placeholder
   // so we reserve ~70px more ourselves. Probe `hasSearchBar` live so SPA
@@ -537,7 +393,7 @@ function setupFixedInWrapper(filterBox: HTMLElement, wrapper: HTMLElement): void
   // wrapper-childList observer below re-runs this when Twitter mutates).
   const syncSpacerHeight = () => {
     const hasSearchBar = !!wrapper.querySelector('[data-testid="SearchBox_Search_Input"]');
-    const gapBelow = hasSearchBar ? 17 : 87;
+    const gapBelow = hasSearchBar ? 33 : 103;
     spacer.style.height = `${filterBox.offsetHeight + gapBelow}px`;
   };
   const syncBoxPosition = () => {
@@ -565,23 +421,20 @@ function setupFixedInWrapper(filterBox: HTMLElement, wrapper: HTMLElement): void
   // the primary column gets narrower). Listen for window resize too.
   window.addEventListener('resize', syncBoxPosition);
 
-  // Watch the wrapper's children: disconnect when our box leaves the DOM, and
-  // otherwise re-sync the spacer. Twitter populates the wrapper asynchronously
-  // on SPA navigation (e.g. Home → Explore → Home), so siblings can appear or
-  // disappear around our spacer after we've already sized it — without this,
-  // a stale measurement leaves news/premium content peeking under the box.
-  const lifecycle = new MutationObserver(() => {
-    if (!filterBox.isConnected) {
-      boxResize.disconnect();
-      wrapperResize.disconnect();
-      lifecycle.disconnect();
-      window.removeEventListener('resize', syncBoxPosition);
-      spacer.remove();
-      return;
-    }
-    syncSpacerHeight();
-  });
-  lifecycle.observe(filterBox.parentNode!, { childList: true });
+  // Twitter populates the wrapper asynchronously on SPA navigation (e.g.
+  // Home → Explore → Home), so siblings can appear or disappear around our
+  // spacer after we've sized it. Re-sync, or news/premium content peeks under
+  // the box.
+  const siblings = new MutationObserver(syncSpacerHeight);
+  siblings.observe(wrapper, { childList: true });
+  return () => {
+    boxResize.disconnect();
+    wrapperResize.disconnect();
+    siblings.disconnect();
+    window.removeEventListener('resize', syncBoxPosition);
+    spacer.remove();
+    filterBox.style.left = filterBox.style.width = '';
+  };
 }
 
 // Twitter's right-sidebar wrapper that holds the scrolling content (Premium,
@@ -592,300 +445,121 @@ function setupFixedInWrapper(filterBox: HTMLElement, wrapper: HTMLElement): void
 function findSidebarWrapper(sidebarContent: Element): HTMLElement | null {
   for (const child of Array.from(sidebarContent.children)) {
     if (child instanceof HTMLElement
-        && !child.classList.contains('filter-phrases-sidebar')) {
+        && !child.classList.contains('bouncer-box')) {
       return child;
     }
   }
   return null;
 }
 
-export function injectFilterPhrasesInput() {
-  const existingInDom = document.querySelectorAll('.filter-phrases-sidebar').length;
-  // Adopt any existing node in the DOM (may have been created by a previous
-  // content-script injection whose module state is gone).
-  if (!filterPhrasesContainer || !filterPhrasesContainer.isConnected) {
-    filterPhrasesContainer = document.querySelector<HTMLElement>('.filter-phrases-sidebar');
-  }
-  if (filterPhrasesContainer && filterPhrasesContainer.isConnected) {
-    console.log('[Bouncer] injectFilterPhrasesInput: adopting existing box (DOM count=', existingInDom, ')');
-    updateSidebarFilterVisibility();
-    return;
-  }
-  console.log('[Bouncer] injectFilterPhrasesInput: will create new box (DOM count before=', existingInDom, ')');
+let panelHome: 'column' | 'corner' | null = null;
+let releaseColumn: (() => void) | undefined;
+// X hides its column by width alone, so its visibility is read once per
+// column and window size, not on every mutation.
+let checkedColumn: { node: Element; visible: boolean } | undefined;
+const COLUMN_GRACE_MS = 2000;
+let columnWait: 'idle' | 'waiting' | 'over' = 'idle';
 
-  // Don't inject on non-applicable pages
-  if (!_deps.adapter.shouldProcessCurrentPage()) return;
-
-  const sidebar = document.querySelector(_deps.adapter.selectors.sidebar);
-  if (!sidebar) return;
-  const sidebarContent = _deps.adapter.selectors.sidebarContent
-    ? sidebar.querySelector(_deps.adapter.selectors.sidebarContent)
-    : sidebar;
-  if (!sidebarContent) return;
-
-  // Preferred target: inside the sidebar wrapper so our z-index can sit between
-  // the fixed search bar (z=2, Home only) and scrolling content (z=0). Falls
-  // back to the top of sidebarContent if the wrapper can't be found.
-  const wrapper = _deps.adapter.positionSidebarBox ? null : findSidebarWrapper(sidebarContent);
-  let insertParent: Element;
-  let insertBeforeRef: Node | null;
-  let usingWrapper = false;
-  if (wrapper) {
-    // When the wrapper contains Twitter's fixed search bar (Home), insert AFTER
-    // the search bar (children[0]) and its 53px spacer (children[1]) — i.e. as
-    // the third child, before the Premium card. On Explore the search bar is
-    // in the main column, so insert at the top of the wrapper.
-    const hasSearchBar = !!wrapper.querySelector('[data-testid="SearchBox_Search_Input"]');
-    const children = Array.from(wrapper.children);
-    insertParent = wrapper;
-    insertBeforeRef = hasSearchBar ? (children[2] ?? null) : (children[0] ?? null);
-    usingWrapper = true;
-  } else {
-    insertParent = sidebarContent;
-    insertBeforeRef = sidebarContent.firstChild;
-  }
-  // Create the filter phrases container
-  filterPhrasesContainer = document.createElement('div');
-  filterPhrasesContainer.className = usingWrapper
-    ? 'filter-phrases-sidebar filter-phrases-sidebar--in-wrapper'
-    : 'filter-phrases-sidebar';
-
-  filterPhrasesContainer.replaceChildren(parseHTML(buildFilterContainerHTML()));
-
-  // Insert at the chosen target (inside the wrapper, or fallback at top of sidebarContent)
-  if (_deps.adapter.positionSidebarBox) {
-    filterPhrasesContainer.classList.add('filter-phrases-sidebar--in-flow');
-    _deps.adapter.positionSidebarBox(filterPhrasesContainer, insertParent);
-  } else {
-    insertParent.insertBefore(filterPhrasesContainer, insertBeforeRef);
-  }
-  if (usingWrapper && wrapper) setupFixedInWrapper(filterPhrasesContainer, wrapper);
-
-  // Apply theme and update count
+/** Create the one box. It keeps what is unfolded while X rebuilds the page around it. */
+export function startPanel(open: boolean): void {
+  if (panel) return;
+  panel = createPanel({
+    filters: () => savedFilterPhrases,
+    strict: () => strictFilterPhrases,
+    posts: () => filteredPosts,
+    keyOf: filteredPostKey,
+    restoreStatus: post => filteredRestoreStatuses.get(post),
+    replies: () => repliesFiltered,
+    status: () => modelStatus,
+    filtering: () => statusFilteringEnabled && savedFilterPhrases.length > 0,
+    add: addFilterPhrase,
+    remove: removeFilterPhrase,
+    setStrict: setFilterStrictness,
+    setReplies: filterReplies => setStorage({ filterReplies }),
+    restore: restorePostSnapshot,
+    async checkModel() {
+      const response: { success?: boolean; error?: string } | undefined = await chrome.runtime.sendMessage({ type: 'getLocalModelStatus' });
+      if (!response?.success) throw new Error(response?.error || 'The model check did not complete.');
+    },
+    saveOpen(panelOpen) {
+      setStorage({ panelOpen }).catch(err => console.error('[Bouncer] Failed to remember the panel:', err));
+    },
+  }, open);
+  window.addEventListener('resize', () => { checkedColumn = undefined; placePanel(); });
+  placePanel();
   updateTheme();
-  updateFilteredTabCount();
-
-  setupFilterBoxEventHandlers(filterPhrasesContainer);
-
-  // Update visibility based on current page
-  updateSidebarFilterVisibility();
-}
-
-// Common event handler setup for filter boxes (sidebar and bottom)
-function setupFilterBoxEventHandlers(container: HTMLElement) {
-  // Idempotency guard: a re-entrant inject (e.g. handleDOMMutation firing
-  // mid-refresh) would otherwise attach two click handlers and every user
-  // click would toggle the filtered modal on then immediately off.
-  if ((container as HTMLElement & { __ffWired?: boolean }).__ffWired) return;
-  (container as HTMLElement & { __ffWired?: boolean }).__ffWired = true;
-
-  const phrasesListContainer = container.querySelector('.filter-phrases-list')!;
-  const input = container.querySelector<HTMLInputElement>('.filter-phrases-input')!;
-  const placeholderCycle = container.querySelector('.filter-placeholder-cycle');
-  const toggleBtn = container.querySelector('.filtered-toggle-btn')!;
-  const settingsBtn = container.querySelector('.filter-settings-btn')!;
-
-  // Show/hide animated placeholder based on input state and existing phrases
-  function updatePlaceholderVisibility() {
-    if (!placeholderCycle) return;
-    const hasPhrases = phrasesListContainer.children.length > 0;
-    const hasText = input.value.length > 0;
-    placeholderCycle.classList.toggle('hidden', hasPhrases || hasText);
-  }
-  input.addEventListener('input', updatePlaceholderVisibility);
-
-  // Settings button click
-  settingsBtn.addEventListener('click', () => showSettingsModal());
-
-  // Toggle filtered view on button click
-  toggleBtn.addEventListener('click', () => {
-    toggleFilteredTab(!filteredTabActive);
-    updateFilteredToggleButtons();
-  });
-
-  // Load and render saved descriptions
   syncFilterPhrases();
-
-  // Enter or comma key to add phrase
-  input.addEventListener('keypress', (e) => {
-    if (e.key === 'Enter' || e.key === ',') {
-      e.preventDefault();
-      (async () => {
-        const added = await addFilterPhrase(input.value.trim());
-        if (added) input.value = '';
-        updatePlaceholderVisibility();
-      })().catch(err => console.error('[UI] filter phrase keypress handler failed:', err));
-    }
-  });
-
-  // Handle pasting comma-separated lists
-  input.addEventListener('paste', (e) => {
-    const pasted = e.clipboardData!.getData('text');
-    if (pasted.includes(',')) {
-      e.preventDefault();
-      (async () => {
-        const phrases = pasted.split(',').map(s => s.trim()).filter(Boolean);
-        for (let index = 0; index < phrases.length; index++) {
-          if (!await addFilterPhrase(phrases[index]) && !(await getDescriptions(_deps.descriptionsKey)).includes(phrases[index])) {
-            input.value = phrases.slice(index).join(', ');
-            updatePlaceholderVisibility();
-            return;
-          }
-        }
-        input.value = '';
-        updatePlaceholderVisibility();
-      })().catch(err => console.error('[UI] filter phrase paste handler failed:', err));
-    }
-  });
-
-  // Update visibility based on current page
-  updateSidebarFilterVisibility();
 }
 
-// ==================== Bottom Filter ====================
+function leaveColumn(): void {
+  releaseColumn?.();
+  releaseColumn = undefined;
+  panel?.element.classList.remove('bouncer-box--in-wrapper', 'bouncer-box--in-flow');
+}
 
-function toggleBottomFilter(expanded: boolean) {
-  bottomFilterExpanded = expanded;
-
-  if (bottomFilterContainer) {
-    if (expanded) {
-      bottomFilterContainer.classList.add('expanded');
-      bottomFilterContainer.classList.remove('collapsed');
-    } else {
-      bottomFilterContainer.classList.remove('expanded');
-      bottomFilterContainer.classList.add('collapsed');
-    }
+function visibleColumn(): Element | null {
+  const { sidebar, sidebarContent } = _deps.adapter.selectors;
+  const column = document.querySelector(sidebar)?.querySelector(sidebarContent);
+  if (!column) return null;
+  if (checkedColumn?.node !== column) {
+    checkedColumn = { node: column, visible: column.checkVisibility?.() ?? true };
   }
+  return checkedColumn.visible ? column : null;
 }
 
-function updateBottomFilterPosition() {
-  if (!bottomFilterContainer || !bottomFilterContainer.isConnected) return;
-
-  const primaryColumn = document.querySelector(_deps.adapter.selectors.primaryColumn);
-  if (primaryColumn) {
-    const style = window.getComputedStyle(primaryColumn);
-    const borderLeft = parseFloat(style.borderLeftWidth) || 0;
-    const borderRight = parseFloat(style.borderRightWidth) || 0;
-    const rect = primaryColumn.getBoundingClientRect();
-
-    bottomFilterContainer.style.left = (rect.left + borderLeft) + 'px';
-    bottomFilterContainer.style.width = (rect.width - borderLeft - borderRight) + 'px';
-  }
-}
-
-function updateBottomFilterVisibility() {
-  if (!bottomFilterContainer || !bottomFilterContainer.isConnected) return;
-
+/** Put the box under X's search box, or in the corner when X shows no right column. */
+export function placePanel(): void {
+  if (!panel) return;
+  const box = panel.element;
   if (!_deps.adapter.shouldProcessCurrentPage()) {
-    bottomFilterContainer.remove();
-    bottomFilterContainer = null;
-  }
-}
-
-export function injectBottomFilterBox() {
-  const existingInDom = document.querySelectorAll('.filter-phrases-bottom').length;
-  // Adopt any existing node left by a previous injection
-  if (!bottomFilterContainer || !bottomFilterContainer.isConnected) {
-    bottomFilterContainer = document.querySelector<HTMLElement>('.filter-phrases-bottom');
-  }
-  if (bottomFilterContainer && bottomFilterContainer.isConnected) {
-    console.log('[Bouncer] injectBottomFilterBox: adopting existing box (DOM count=', existingInDom, ')');
-    updateBottomFilterVisibility();
+    leaveColumn();
+    box.remove();
+    panelHome = null;
     return;
   }
-
-  // Don't inject on non-applicable pages
-  if (!_deps.adapter.shouldProcessCurrentPage()) return;
-
-  // Create the bottom filter container - just the pill itself
-  bottomFilterContainer = document.createElement('div');
-  bottomFilterContainer.className = 'filter-phrases-bottom expanded';
-
-  bottomFilterContainer.replaceChildren(parseHTML(`
-    <div class="filter-collapse-handle">
-      <span class="filter-collapse-chevron"></span>
-    </div>
-    ${buildFilterContainerHTML()}
-  `));
-
-  // Append to body
-  document.body.appendChild(bottomFilterContainer);
-
-  // Position to match primary column and check visibility
-  updateBottomFilterPosition();
-  updateBottomFilterVisibility();
-  // Update position on resize
-  window.addEventListener('resize', updateBottomFilterPosition);
-  // Also update position and visibility periodically (for SPA navigation that changes layout)
-  const positionInterval = setInterval(() => {
-    if (!bottomFilterContainer || !bottomFilterContainer.isConnected) {
-      clearInterval(positionInterval);
+  const column = visibleColumn();
+  if (!column) {
+    if (panelHome === 'corner' && box.isConnected) return;
+    // A wide page is about to draw its column. Don't flash in the corner first.
+    if (window.innerWidth > 1024 && columnWait !== 'over') {
+      if (columnWait === 'idle') {
+        columnWait = 'waiting';
+        setTimeout(() => { if (columnWait === 'waiting') { columnWait = 'over'; placePanel(); } }, COLUMN_GRACE_MS);
+      }
       return;
     }
-    updateBottomFilterPosition();
-    updateBottomFilterVisibility();
-  }, 500);
-
-  // Apply theme and update count
-  updateTheme();
-  updateFilteredTabCount();
-
-  setupFilterBoxEventHandlers(bottomFilterContainer);
-
-  // Toggle expand/collapse when clicking the collapse handle
-  const collapseHandle = bottomFilterContainer.querySelector('.filter-collapse-handle')!;
-  collapseHandle.addEventListener('click', () => {
-    toggleBottomFilter(!bottomFilterExpanded);
-  });
-}
-
-// ==================== Mobile Filter ====================
-
-function updateMobileFilterVisibility() {
-  if (!mobileFilterContainer || !mobileFilterContainer.isConnected) return;
-
-  if (!_deps.adapter.shouldProcessCurrentPage()) {
-    mobileFilterContainer.remove();
-    mobileFilterContainer = null;
-  }
-}
-
-export function injectMobileFilterBox() {
-  const existingInDom = document.querySelectorAll('.filter-phrases-mobile').length;
-  // Adopt any existing node left by a previous injection
-  if (!mobileFilterContainer || !mobileFilterContainer.isConnected) {
-    mobileFilterContainer = document.querySelector<HTMLElement>('.filter-phrases-mobile');
-  }
-  if (mobileFilterContainer && mobileFilterContainer.isConnected) {
-    console.log('[Bouncer] injectMobileFilterBox: adopting existing box (DOM count=', existingInDom, ')');
-    updateMobileFilterVisibility();
+    leaveColumn();
+    panelHome = 'corner';
+    box.style.display = '';
+    box.classList.add('bouncer-box--corner');
+    document.body.appendChild(box);
     return;
   }
-
-  // Don't inject on non-applicable pages
-  if (!_deps.adapter.shouldProcessCurrentPage()) return;
-
-  // Find the navigation element
-  const nav = document.querySelector(_deps.adapter.selectors.nav);
-  if (!nav) return;
-
-  // Create the mobile filter container
-  mobileFilterContainer = document.createElement('div');
-  mobileFilterContainer.className = 'filter-phrases-mobile';
-
-  mobileFilterContainer.replaceChildren(parseHTML(buildFilterContainerHTML()));
-
-  // Insert before the navigation element
-  nav.parentNode!.insertBefore(mobileFilterContainer, nav);
-
-  // Apply theme and update count
-  updateTheme();
-  updateFilteredTabCount();
-
-  setupFilterBoxEventHandlers(mobileFilterContainer);
-
-  // Update visibility based on current page
-  updateMobileFilterVisibility();
+  columnWait = 'idle';
+  box.classList.remove('bouncer-box--corner');
+  if (_deps.adapter.positionSidebarBox) {
+    // The sticky search wrapper can arrive or move after the initial render.
+    panelHome = 'column';
+    box.classList.add('bouncer-box--in-flow');
+    _deps.adapter.positionSidebarBox(box, column);
+    return;
+  }
+  if (panelHome === 'column' && column.contains(box)) return;
+  leaveColumn();
+  panelHome = 'column';
+  const wrapper = findSidebarWrapper(column);
+  if (!wrapper) {
+    column.insertBefore(box, column.firstChild);
+    return;
+  }
+  // When the wrapper contains Twitter's fixed search bar (Home), insert AFTER
+  // the search bar (children[0]) and its 53px spacer (children[1]) — i.e. as
+  // the third child, before the Premium card. On Explore the search bar is
+  // in the main column, so insert at the top of the wrapper.
+  const hasSearchBar = !!wrapper.querySelector('[data-testid="SearchBox_Search_Input"]');
+  box.classList.add('bouncer-box--in-wrapper');
+  wrapper.insertBefore(box, wrapper.children[hasSearchBar ? 2 : 0] ?? null);
+  releaseColumn = setupFixedInWrapper(box, wrapper);
 }
 
 // ==================== Filter Phrases ====================
@@ -894,259 +568,41 @@ export function syncFilterPhrases() {
   const read = ++phraseSyncRead;
   getDescriptions(_deps.descriptionsKey).then(descriptions => {
     if (read !== phraseSyncRead) return;
-
-    // Update desktop/tablet/mobile containers
-    [filterPhrasesContainer, bottomFilterContainer, mobileFilterContainer].forEach(container => {
-      if (container && container.isConnected) {
-        const phrasesListContainer = container.querySelector('.filter-phrases-list');
-        if (phrasesListContainer) {
-          renderPhrasesInContainer(phrasesListContainer, descriptions);
-        }
-      }
-    });
-    refreshPhrasePopover();
-
+    savedFilterPhrases = descriptions;
+    panel?.refresh();
   }).catch(err => console.error('[UI] Failed to sync filter phrases:', err));
 }
 
-function activeFilterPhrases(value: unknown): string[] {
-  return Array.isArray(value) ? value.filter((phrase): phrase is string => typeof phrase === 'string' && !!phrase.trim()) : [];
+function hasRoomFor(descriptions: string[], phrase: string): boolean {
+  return descriptions.includes(phrase) || descriptions.length < MAX_ACTIVE_FILTERS
+    && descriptions.reduce((total, value) => total + value.length, phrase.length) <= MAX_FILTERS_CHARACTERS;
 }
 
-function renderPhrasesInContainer(container: Element, descriptions: string[]) {
-  descriptions = activeFilterPhrases(descriptions);
-  const previousAnchor = phrasePopover?.anchor;
-  const replacesAnchor = previousAnchor && container.contains(previousAnchor);
-  container.replaceChildren();
-  const len = descriptions.length;
-  descriptions.forEach((desc, index) => {
-    const phrase = document.createElement('button');
-    phrase.type = 'button';
-    phrase.className = 'filter-phrase-inline';
-    phrase.dataset.filterPhrase = desc;
-    phrase.textContent = desc;
-    phrase.setAttribute('aria-haspopup', 'dialog');
-    phrase.setAttribute('aria-expanded', String(!!(phrasePopover?.phrase === desc && replacesAnchor)));
-    if (strictFilterPhrases.includes(desc)) {
-      const pill = document.createElement('span');
-      pill.className = 'filter-strict-pill';
-      pill.textContent = 'Strict';
-      phrase.appendChild(pill);
-    }
-    phrase.addEventListener('click', () => {
-      if (phrasePopover?.anchor === phrase) closePhrasePopover();
-      else openPhrasePopover(phrase, desc);
-    });
-    container.appendChild(phrase);
-    if (replacesAnchor && phrasePopover?.phrase === desc) {
-      phrasePopover.anchor = phrase;
-    }
-
-    if (index < len - 1) {
-      const separator = document.createElement('span');
-      separator.className = 'filter-phrase-separator';
-      separator.textContent = ', ';
-      container.appendChild(separator);
-    } else if (len > 1) {
-      // Oxford comma before "and" (which lives in the wrapper element)
-      const separator = document.createElement('span');
-      separator.className = 'filter-phrase-separator';
-      separator.textContent = ', ';
-      container.appendChild(separator);
-    }
-  });
-
-  // Hide placeholder when there are any phrases
-  const placeholderCycle = container.parentElement?.querySelector('.filter-placeholder-cycle');
-  if (placeholderCycle) {
-    placeholderCycle.classList.toggle('hidden', len > 0);
-  }
-  if (replacesAnchor && phrasePopover && !descriptions.includes(phrasePopover.phrase)) closePhrasePopover();
-}
-
-interface PhrasePopover {
-  element: HTMLElement;
-  phrase: string;
-  anchor: HTMLButtonElement;
-  returnFocus: HTMLElement;
-  saving: boolean;
-  cleanup: () => void;
-}
-let phrasePopover: PhrasePopover | undefined;
-let phrasePopoverId = 0;
-
-function closePhrasePopover(returnFocus = true): void {
-  const current = phrasePopover;
-  if (!current) return;
-  phrasePopover = undefined;
-  current.cleanup();
-  current.element.remove();
-  current.anchor.setAttribute('aria-expanded', 'false');
-  if (returnFocus || document.activeElement === document.body || current.element.contains(document.activeElement)) {
-    if (current.anchor.isConnected) current.anchor.focus();
-    else if (current.returnFocus.isConnected) current.returnFocus.focus();
-  }
-}
-
-function refreshPhrasePopover(): void {
-  const current = phrasePopover;
-  if (!current) return;
-  if (!current.anchor.isConnected) {
-    closePhrasePopover();
-    return;
-  }
-  const strict = strictFilterPhrases.includes(current.phrase);
-  current.element.querySelectorAll<HTMLButtonElement>('[data-strictness]').forEach(button => {
-    button.setAttribute('aria-pressed', String((button.dataset.strictness === 'strict') === strict));
-  });
-  let total = 0;
-  let restored = 0;
-  const projectedStrict = [...new Set([...strictFilterPhrases, current.phrase])];
-  const activePhrases = reconciledFilterPhrases ?? [];
-  for (const post of filteredPosts) {
-    if (!displayedMatches(post).includes(current.phrase)) continue;
-    total++;
-    const scores = post.classification?.scores?.filter(score => activePhrases.includes(score.label));
-    if (!post.userOverride && scores?.some(score => score.label === current.phrase)
-        && !decideMatches(scores, post.classification?.textSent, projectedStrict).shouldHide) restored++;
-  }
-  const impact = current.element.querySelector<HTMLElement>('.filter-strictness-impact')!;
-  impact.hidden = strict || total === 0;
-  impact.textContent = `Strict would bring back ${restored} of ${total} hidden posts.`;
-  positionPhrasePopover();
-}
-
-function positionPhrasePopover(): void {
-  const current = phrasePopover;
-  if (!current) return;
-  const rect = current.anchor.getBoundingClientRect();
-  const width = current.element.getBoundingClientRect().width || 264;
-  const height = current.element.getBoundingClientRect().height || 180;
-  current.element.style.left = `${Math.max(8, Math.min(rect.left, window.innerWidth - width - 8))}px`;
-  const below = rect.bottom + 8;
-  current.element.style.top = `${below + height <= window.innerHeight ? below : Math.max(8, rect.top - height - 8)}px`;
-}
-
-function openPhrasePopover(anchor: HTMLButtonElement, phrase: string): void {
-  closePhrasePopover();
-  const element = document.createElement('div');
-  element.className = 'filter-strictness-popover';
-  element.setAttribute('role', 'dialog');
-  const title = document.createElement('strong');
-  title.id = `filter-strictness-title-${++phrasePopoverId}`;
-  title.textContent = phrase;
-  element.setAttribute('aria-labelledby', title.id);
-  const group = document.createElement('div');
-  group.className = 'filter-strictness-options';
-  group.setAttribute('role', 'group');
-  group.setAttribute('aria-label', 'Strictness');
-  for (const strict of [false, true]) {
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.dataset.strictness = strict ? 'strict' : 'standard';
-    button.textContent = strict ? 'Strict' : 'Standard';
-    button.addEventListener('click', asyncHandler(async () => {
-      const current = phrasePopover;
-      if (!current || current.element !== element || current.saving || strictFilterPhrases.includes(phrase) === strict) return;
-      current.saving = true;
-      refreshPhrasePopover();
-      try {
-        const response: { success?: boolean; error?: string } | undefined = await chrome.runtime.sendMessage({
-          type: 'setFilterStrictness', siteId: _deps.adapter.siteId, phrase, strict,
-        });
-        if (!response?.success) throw new Error(response?.error || 'Filter strictness could not be saved.');
-      } catch (error) {
-        console.error('[Bouncer] Filter strictness save failed:', error);
-      } finally {
-        current.saving = false;
-        refreshPhrasePopover();
-      }
-    }));
-    group.appendChild(button);
-  }
-  const impact = document.createElement('p');
-  impact.className = 'filter-strictness-impact';
-  const actions = document.createElement('div');
-  actions.className = 'filter-strictness-actions';
-  const remove = document.createElement('button');
-  remove.type = 'button';
-  remove.className = 'filter-strictness-remove';
-  remove.textContent = 'Remove filter';
-  remove.addEventListener('click', asyncHandler(async () => {
-    const returnFocus = phrasePopover?.returnFocus;
-    await removeFilterPhrase(phrase);
-    if (phrasePopover?.element === element) closePhrasePopover();
-    if (!phrasePopover && returnFocus?.isConnected) returnFocus.focus();
-  }));
-  const done = document.createElement('button');
-  done.type = 'button';
-  done.textContent = 'Done';
-  done.addEventListener('click', () => closePhrasePopover());
-  actions.append(remove, done);
-  element.append(title, group, impact, actions);
-  const outside = (event: Event) => {
-    if (event.target instanceof Node && !element.contains(event.target) && !phrasePopover?.anchor.contains(event.target)) closePhrasePopover(false);
-  };
-  const escape = (event: KeyboardEvent) => {
-    if (event.key === 'Escape') { event.preventDefault(); closePhrasePopover(false); }
-  };
-  document.addEventListener('click', outside, true);
-  document.addEventListener('keydown', escape);
-  window.addEventListener('resize', positionPhrasePopover);
-  window.addEventListener('scroll', positionPhrasePopover, true);
-  phrasePopover = { element, phrase, anchor,
-    returnFocus: anchor.closest('.filter-phrases-container')?.querySelector<HTMLElement>('.filter-phrases-input') || anchor,
-    saving: false, cleanup: () => {
-    document.removeEventListener('click', outside, true);
-    document.removeEventListener('keydown', escape);
-    window.removeEventListener('resize', positionPhrasePopover);
-    window.removeEventListener('scroll', positionPhrasePopover, true);
-  } };
-  anchor.setAttribute('aria-expanded', 'true');
-  document.body.appendChild(element);
-  refreshPhrasePopover();
-  group.querySelector<HTMLButtonElement>('[aria-pressed="true"]')?.focus();
-}
-
-const CATEGORY_LIMIT_WARNING = 'You have too many filter categories - please remove some before adding more';
-
-function filterLimitWarning(descriptions: string[], phrase: string): string | undefined {
-  if (descriptions.includes(phrase)) return;
-  if (descriptions.length >= MAX_ACTIVE_FILTERS) return MAX_FILTERS_WARNING;
-  if (descriptions.reduce((total, value) => total + value.length, phrase.length) > MAX_FILTERS_CHARACTERS) return CATEGORY_LIMIT_WARNING;
-}
-
-export async function addFilterPhrase(text: string) {
-  console.log('[Bouncer] addFilterPhrase called with:', text);
-  text = text.trim();
-  if (!text) return false;
-
+export async function addFilterPhrase(phrase: string): Promise<AddOutcome> {
+  phrase = phrase.trim();
   try {
     const descriptions = await getDescriptions(_deps.descriptionsKey);
-    console.log('[Bouncer] Current descriptions:', descriptions);
-
-    if (descriptions.includes(text)) { console.log('[Bouncer] Already exists'); return false; }
-
-    const warning = filterLimitWarning(descriptions, text);
-    if (warning) {
-      showCategoryLimitWarning(warning);
-      return false;
-    }
-
+    if (descriptions.includes(phrase)) return 'exists';
+    if (!phrase || !hasRoomFor(descriptions, phrase)) return phrase ? 'full' : 'failed';
     const response: { success?: boolean; added?: boolean; error?: string } | undefined = await chrome.runtime.sendMessage({
-      type: 'addFilterPhrase', siteId: _deps.adapter.siteId, phrase: text,
+      type: 'addFilterPhrase', siteId: _deps.adapter.siteId, phrase,
     });
     if (!response?.success) throw new Error(response?.error || 'The local filter action did not complete.');
-    if (!response.added) return false;
-    console.log('[Bouncer] addFilterPhrase complete');
     syncFilterPhrases();
-    return true;
+    return response.added ? 'added' : 'exists';
   } catch (err) {
-    if (err instanceof Error && err.message === MAX_FILTERS_WARNING) showCategoryLimitWarning(MAX_FILTERS_WARNING);
-    if (err instanceof Error && err.message === 'Filter phrases exceed the 1000-character limit.') showCategoryLimitWarning(CATEGORY_LIMIT_WARNING);
     console.error('[Bouncer] addFilterPhrase error:', err);
-    return false;
+    // Another tab can take the last place between the read and the save.
+    const latest = await getDescriptions(_deps.descriptionsKey).catch(() => []);
+    return hasRoomFor(latest, phrase) ? 'failed' : 'full';
   }
+}
+
+async function setFilterStrictness(phrase: string, strict: boolean): Promise<void> {
+  const response: { success?: boolean; error?: string } | undefined = await chrome.runtime.sendMessage({
+    type: 'setFilterStrictness', siteId: _deps.adapter.siteId, phrase, strict,
+  });
+  if (!response?.success) throw new Error(response?.error || 'Filter strictness could not be saved.');
 }
 
 export async function removeFilterPhrase(phrase: string) {
@@ -1157,190 +613,7 @@ export async function removeFilterPhrase(phrase: string) {
   syncFilterPhrases();
 }
 
-// ==================== Settings Modal ====================
-
-export function showSettingsModal() {
-  // Remove existing modal if any
-  if (settingsModal && settingsModal.isConnected) {
-    settingsModal.remove();
-  }
-
-  // Create modal overlay
-  settingsModal = document.createElement('div');
-  settingsModal.className = 'settings-modal-overlay';
-
-  const iframe = document.createElement('iframe');
-  iframe.className = 'settings-modal-iframe';
-  iframe.src = chrome.runtime.getURL('popup.html');
-  iframe.addEventListener('load', () => {
-    const theme = _deps.adapter.getThemeMode();
-    iframe.contentWindow?.postMessage({ type: 'setTheme', theme }, '*');
-  });
-  settingsModal.appendChild(iframe);
-  document.body.appendChild(settingsModal);
-
-  // Listen for messages from iframe
-  let hasResized = false;
-  const messageHandler = (event: MessageEvent<{ type?: string; height?: number }>) => {
-    if (event.source !== iframe.contentWindow || !event.data) return;
-    if (event.data.type === 'closeSettingsModal') {
-      closeSettingsModal();
-      window.removeEventListener('message', messageHandler);
-    } else if (event.data.type === 'settingsResize' && iframe) {
-      if (!hasResized) {
-        // First resize: set height without transition, then fade in
-        hasResized = true;
-        iframe.style.transition = 'transform 0.2s ease';
-        iframe.style.height = event.data.height + 'px';
-        requestAnimationFrame(() => {
-          settingsModal!.classList.add('visible');
-          // Re-enable height transitions for subsequent resizes
-          setTimeout(() => {
-            if (iframe) iframe.style.transition = '';
-          }, 200);
-        });
-      } else {
-        iframe.style.height = event.data.height + 'px';
-      }
-    }
-  };
-  window.addEventListener('message', messageHandler);
-
-  // Close on overlay click (but not iframe click)
-  const modal = settingsModal;
-  modal.addEventListener('click', (e) => {
-    if (e.target === modal) {
-      closeSettingsModal();
-    }
-  });
-
-  // Close on escape key
-  const escHandler = (e: KeyboardEvent) => {
-    if (e.key === 'Escape') {
-      closeSettingsModal();
-      document.removeEventListener('keydown', escHandler);
-    }
-  };
-  document.addEventListener('keydown', escHandler);
-}
-
-function closeSettingsModal() {
-  if (settingsModal && settingsModal.isConnected) {
-    settingsModal.classList.remove('visible');
-    setTimeout(() => {
-      if (settingsModal && settingsModal.isConnected) {
-        settingsModal.remove();
-      }
-      settingsModal = null;
-    }, 200);
-  } else {
-    settingsModal = null;
-  }
-}
-
-// ==================== Filtered Toggle Buttons ====================
-
-export function updateFilteredToggleButtons() {
-  const containers = [filterPhrasesContainer, bottomFilterContainer, mobileFilterContainer];
-  containers.forEach(container => {
-    if (container && container.isConnected) {
-      const toggleBtn = container.querySelector('.filtered-toggle-btn');
-      if (toggleBtn) {
-        if (filteredTabActive) {
-          toggleBtn.classList.add('active');
-        } else {
-          toggleBtn.classList.remove('active');
-        }
-      }
-    }
-  });
-}
-
-export function updateFilteredTabCount() {
-  const newCount = filteredPosts.length;
-  const countText = `(${newCount})`;
-  const shouldAnimate = newCount > previousFilteredCount;
-  previousFilteredCount = newCount;
-
-  const containers = [filterPhrasesContainer, bottomFilterContainer, mobileFilterContainer];
-  containers.forEach(container => {
-    if (container && container.isConnected) {
-      const countEl = container.querySelector('.filtered-toggle-count');
-      if (countEl) {
-        countEl.textContent = countText;
-        if (shouldAnimate) {
-          countEl.classList.remove('bump');
-          void (countEl as HTMLElement).offsetWidth;
-          countEl.classList.add('bump');
-        }
-      }
-    }
-  });
-  refreshPhrasePopover();
-}
-
 // ==================== Local model status ====================
-
-interface ModelStatusView {
-  variant: 'info' | 'progress' | 'warning';
-  body: string;
-  dismissible: boolean;
-}
-
-export function modelStatusView(status: LocalModelStatus): ModelStatusView | null {
-  status = normalizeLocalModelStatus(status);
-  if (status.state === 'ready') return null;
-  const view = localModelStatusView(status);
-  const progress = status.state === 'checking';
-  return {
-    variant: progress ? 'progress' : view.tone === 'error' ? 'warning' : 'info',
-    body: view.text,
-    dismissible: !progress,
-  };
-}
-
-function ensureModelStatusEl(): HTMLElement {
-  if (modelStatusEl && document.body.contains(modelStatusEl)) return modelStatusEl;
-  modelStatusEl = document.createElement('div');
-  modelStatusEl.className = 'bouncer-model-status';
-  document.body.appendChild(modelStatusEl);
-  return modelStatusEl;
-}
-
-let statusFilteringEnabled = true;
-let statusHasFilters = false;
-let modelStatusPresentationRevision = 0;
-
-export function updateModelStatusIndicator(status: LocalModelStatus): void {
-  status = normalizeLocalModelStatus(status);
-  const presentationRevision = ++modelStatusPresentationRevision;
-  const condition = status.state;
-  if (modelStatusDismissed !== condition) modelStatusDismissed = null;
-  const view = !statusFilteringEnabled || !statusHasFilters || modelStatusDismissed === condition
-    ? null : modelStatusView(status);
-  if (!view) {
-    modelStatusEl?.classList.remove('visible');
-    return;
-  }
-  const el = ensureModelStatusEl();
-  el.classList.remove('bouncer-model-status--info', 'bouncer-model-status--progress', 'bouncer-model-status--warning');
-  el.classList.add(`bouncer-model-status--${view.variant}`);
-  el.replaceChildren(parseHTML(
-    `<span class="bouncer-model-status-dot"></span>` +
-    `<span class="bouncer-model-status-text"><strong>Bouncer:</strong> ${escapeHtml(view.body)}</span>` +
-    '<button class="bouncer-model-status-settings" type="button">Settings</button>' +
-    (view.dismissible ? '<button class="bouncer-model-status-close" aria-label="Dismiss">&times;</button>' : '')
-  ));
-  el.querySelector('.bouncer-model-status-settings')?.addEventListener('click', showSettingsModal);
-  el.querySelector('.bouncer-model-status-close')?.addEventListener('click', () => {
-    modelStatusDismissed = condition;
-    el.classList.remove('visible');
-  });
-  requestAnimationFrame(() => {
-    if (presentationRevision === modelStatusPresentationRevision && statusFilteringEnabled
-        && statusHasFilters && modelStatusDismissed !== condition) el.classList.add('visible');
-  });
-}
 
 interface ModelLoadingStorageSnapshot {
   nativeModelStatus?: unknown;
@@ -1412,335 +685,49 @@ export function createModelLoadingCoordinator(
   };
 }
 
-let modelLoadingListenerInitialized = false;
-export function initModelLoadingListener(): void {
-  if (modelLoadingListenerInitialized) return;
-  modelLoadingListenerInitialized = true;
-  const descriptionsKey = _deps.descriptionsKey;
+let statusFilteringEnabled = true;
+let modelStatus = initialModelStatus();
+let repliesFiltered = true;
+
+let panelStateInitialized = false;
+/** Follow the stored settings the panel shows, and retry posts once the model is back. */
+export function initPanelState(): void {
+  if (panelStateInitialized) return;
+  panelStateInitialized = true;
   let snapshotPending = true;
   const changedContext = new Set<string>();
   const coordinator = createModelLoadingCoordinator(
-    status => updateModelStatusIndicator(status),
+    status => { modelStatus = status; panel?.refresh(); },
     () => _deps.processExistingPosts(),
   );
   chrome.storage.onChanged.addListener((changes, areaName) => {
     if (areaName !== 'local') return;
     if (snapshotPending) Object.keys(changes).forEach(key => changedContext.add(key));
     if (changes.enabled) statusFilteringEnabled = changes.enabled.newValue !== false;
-    if (changes[descriptionsKey]) statusHasFilters = activeFilterPhrases(changes[descriptionsKey].newValue).length > 0;
+    if (changes.filterReplies) repliesFiltered = changes.filterReplies.newValue !== false;
     coordinator.handleChanges(changes);
-    if (changes.enabled || changes[descriptionsKey]) updateModelStatusIndicator(coordinator.getStatus());
+    if (changes.enabled || changes.filterReplies) panel?.refresh();
   });
-  getStorage(['nativeModelStatus', 'enabled', descriptionsKey])
+  getStorage(['nativeModelStatus', 'enabled', 'filterReplies'])
     .then(data => {
       if (!changedContext.has('enabled')) statusFilteringEnabled = data.enabled !== false;
-      if (!changedContext.has(descriptionsKey)) statusHasFilters = activeFilterPhrases(data[descriptionsKey]).length > 0;
+      if (!changedContext.has('filterReplies')) repliesFiltered = data.filterReplies !== false;
       snapshotPending = false;
       coordinator.finishInitialLoad(data);
     })
     .catch(err => {
-      console.error('[UI] Failed to load local model status:', err);
+      console.error('[UI] Failed to load panel state:', err);
       snapshotPending = false;
       coordinator.finishInitialLoad({});
     });
 }
 
-// ==================== Filtered Tab / Modal ====================
+// ==================== Restore ====================
 
-export function toggleFilteredTab(active: boolean) {
-  if (active === filteredTabActive) return;
-  filteredTabActive = active;
-
-  if (active) {
-    if (!filteredModalBackdrop || !filteredModalBackdrop.isConnected) {
-      filteredModalBackdrop = document.createElement('div');
-      filteredModalBackdrop.className = 'filtered-modal-backdrop';
-
-      filteredViewContainer = document.createElement('div');
-      filteredViewContainer.className = 'filtered-view-container';
-
-      const header = document.createElement('div');
-      header.className = 'filtered-modal-header';
-      header.replaceChildren(parseHTML(`
-        <button class="filtered-modal-close" aria-label="Close">
-          <svg viewBox="0 0 24 24"><path d="M10.59 12L4.54 5.96l1.42-1.42L12 10.59l6.04-6.05 1.42 1.42L13.41 12l6.05 6.04-1.42 1.42L12 13.41l-6.04 6.05-1.42-1.42L10.59 12z"></path></svg>
-        </button>
-        <span class="filtered-modal-title">Filtered posts</span>
-      `));
-
-      const content = document.createElement('div');
-      content.className = 'filtered-modal-content';
-
-      filteredViewContainer.appendChild(header);
-      filteredViewContainer.appendChild(content);
-      filteredModalBackdrop.appendChild(filteredViewContainer);
-      document.body.appendChild(filteredModalBackdrop);
-
-      filteredModalBackdrop.addEventListener('click', (e) => {
-        if (e.target === filteredModalBackdrop) {
-          toggleFilteredTab(false);
-          updateFilteredToggleButtons();
-        }
-      });
-
-      header.querySelector('.filtered-modal-close')!.addEventListener('click', () => {
-        toggleFilteredTab(false);
-        updateFilteredToggleButtons();
-      });
-
-      document.addEventListener('keydown', (e) => {
-        if (e.key === 'Escape' && filteredTabActive) {
-          toggleFilteredTab(false);
-          updateFilteredToggleButtons();
-        }
-      });
-
-      updateTheme();
-    }
-
-    filteredModalBackdrop.classList.add('visible');
-    renderFilteredPostsView(filteredViewContainer!.querySelector('.filtered-modal-content')!);
-  } else {
-    if (filteredModalBackdrop) {
-      filteredModalBackdrop.classList.remove('visible');
-    }
-
-    // Restore verification bars that may have been removed while on Filtered tab
-    restoreVerificationBars();
-  }
-}
-
-export function renderFilteredPostsView(container: Element) {
-  if (filteredPosts.length === 0) {
-    container.replaceChildren(parseHTML(`
-      <div class="filtered-posts-container">
-        <div class="filtered-posts-empty">
-          No posts have been filtered out in this session.<br>
-          Removed posts will appear here.
-        </div>
-      </div>
-    `));
-    return;
-  }
-
-  // Create a container for the posts
-  container.replaceChildren(parseHTML('<div class="slop-posts-container"></div>'));
-  const postsContainer = container.querySelector('.slop-posts-container')!;
-
-  // Render posts in reverse order (newest first)
-  [...filteredPosts].reverse().forEach((post) => {
-    const { post: postContent } = post;
-    const wrapper = document.createElement('div');
-    wrapper.className = 'slop-post-wrapper';
-    renderedFilteredSnapshots.set(wrapper, post);
-
-    // Main post row: avatar + body
-    const postRow = document.createElement('div');
-    postRow.className = 'slop-post';
-
-    // Avatar — show image if available, otherwise show initial as fallback
-    const avatar = document.createElement('div');
-    avatar.className = 'slop-post-avatar';
-    if (postContent.avatarUrl) {
-      const img = document.createElement('img');
-      img.src = postContent.avatarUrl;
-      avatar.appendChild(img);
-    } else {
-      // Fallback: show first letter of display name or handle
-      const initial = (postContent.author?.[0] || postContent.handle?.[1] || '?').toUpperCase();
-      const fallback = document.createElement('span');
-      fallback.className = 'slop-avatar-initial';
-      fallback.textContent = initial;
-      avatar.appendChild(fallback);
-    }
-    postRow.appendChild(avatar);
-
-    // Body
-    const body = document.createElement('div');
-    body.className = 'slop-post-body';
-
-    // Top row: meta + category tag
-    const top = document.createElement('div');
-    top.className = 'slop-post-top';
-
-    const meta = document.createElement('div');
-    meta.className = 'slop-post-meta';
-    if (postContent.author) {
-      // Extract display name — author field has "DisplayName@handle · time" concatenated
-      // Use handle to split if available, otherwise use full author string
-      let displayName = postContent.author;
-      if (postContent.handle) {
-        const handleIdx = displayName.indexOf(postContent.handle);
-        if (handleIdx > 0) displayName = displayName.substring(0, handleIdx);
-      }
-      const nameSpan = document.createElement('span');
-      nameSpan.className = 'slop-post-name';
-      nameSpan.textContent = displayName;
-      meta.appendChild(nameSpan);
-    }
-    if (postContent.handle || postContent.timeText) {
-      const handleSpan = document.createElement('span');
-      handleSpan.className = 'slop-post-handle';
-      const parts = [postContent.handle, postContent.timeText].filter(Boolean);
-      handleSpan.textContent = parts.join(' · ');
-      meta.appendChild(handleSpan);
-    }
-    top.appendChild(meta);
-
-    if (displayedMatches(post).length) {
-      const names = displayedMatches(post);
-      if (names.length > 0) {
-        const tagGroup = document.createElement('div');
-        tagGroup.style.display = 'flex';
-        tagGroup.style.gap = '5px';
-        tagGroup.style.marginLeft = '8px';
-        for (const name of names) {
-          const tag = document.createElement('span');
-          tag.className = 'slop-category-tag';
-          tag.style.marginLeft = '0';
-          tag.textContent = name.toUpperCase();
-          tagGroup.appendChild(tag);
-        }
-        top.appendChild(tagGroup);
-      }
-    }
-    body.appendChild(top);
-
-    // Tweet text — use sanitized HTML to preserve links/emojis/formatting
-    if (postContent.textHtml) {
-      const textDiv = document.createElement('div');
-      textDiv.className = 'slop-post-text';
-      textDiv.replaceChildren(DOMPurify.sanitize(postContent.textHtml, { RETURN_DOM_FRAGMENT: true }));
-      body.appendChild(textDiv);
-    } else if (post.evaluationText) {
-      const textDiv = document.createElement('div');
-      textDiv.className = 'slop-post-text';
-      textDiv.textContent = post.evaluationText;
-      body.appendChild(textDiv);
-    }
-
-    // Quote tweet — render as a mini-card with avatar, author, and text
-    if (postContent.quote) {
-      const quoteBox = document.createElement('div');
-      quoteBox.className = 'slop-quote-box';
-
-      // Quote header: avatar + author info
-      const quoteHeader = document.createElement('div');
-      quoteHeader.className = 'slop-quote-header';
-
-      if (postContent.quote.avatarUrl) {
-        const qAvatar = document.createElement('img');
-        qAvatar.className = 'slop-quote-avatar';
-        qAvatar.src = postContent.quote.avatarUrl;
-        quoteHeader.appendChild(qAvatar);
-      }
-
-      if (postContent.quote.author) {
-        let qDisplayName = postContent.quote.author;
-        if (postContent.quote.handle) {
-          const idx = qDisplayName.indexOf(postContent.quote.handle);
-          if (idx > 0) qDisplayName = qDisplayName.substring(0, idx);
-        }
-        const qName = document.createElement('span');
-        qName.className = 'slop-quote-name';
-        qName.textContent = qDisplayName;
-        quoteHeader.appendChild(qName);
-      }
-      if (postContent.quote.handle || postContent.quote.timeText) {
-        const qMeta = document.createElement('span');
-        qMeta.className = 'slop-quote-handle';
-        const parts = [postContent.quote.handle, postContent.quote.timeText].filter(Boolean);
-        qMeta.textContent = parts.join(' · ');
-        quoteHeader.appendChild(qMeta);
-      }
-      quoteBox.appendChild(quoteHeader);
-
-      // Quote text
-      if (postContent.quote.textHtml) {
-        const quoteText = document.createElement('div');
-        quoteText.className = 'slop-quote-text';
-        quoteText.replaceChildren(DOMPurify.sanitize(postContent.quote.textHtml, { RETURN_DOM_FRAGMENT: true }));
-        quoteBox.appendChild(quoteText);
-      }
-
-      body.appendChild(quoteBox);
-    }
-
-    // Images (skip if media was blurred/age-restricted on the platform)
-    if (postContent.imageUrls && postContent.imageUrls.length > 0 && !postContent.mediaBlurred) {
-      const mediaContainer = document.createElement('div');
-      mediaContainer.className = 'slop-media-container';
-      postContent.imageUrls.forEach(url => {
-        const img = document.createElement('img');
-        img.src = url;
-        img.className = 'slop-media-image';
-        img.loading = 'lazy';
-        mediaContainer.appendChild(img);
-      });
-      body.appendChild(mediaContainer);
-    }
-
-    // Show exact matches for classifications and labeled manual actions.
-    // A manual action without a label uses its current action text instead.
-    const reasoning = document.createElement('div');
-    reasoning.className = 'slop-post-reasoning';
-    reasoning.textContent = displayedMatches(post).length
-      ? `Matched: ${displayedMatches(post).map(label => {
-        const score = post.classification?.scores?.find(entry => entry.label === label)?.score;
-        return score === undefined ? label : `${label} · ${score.toFixed(2)}`;
-      }).join(', ')}`
-      : (post.reasoning || 'Filtered');
-    body.appendChild(reasoning);
-
-    // Actions row
-    const actions = document.createElement('div');
-    actions.className = 'slop-post-actions';
-
-    const restoreBtn = document.createElement('button');
-    restoreBtn.className = 'slop-restore';
-    restoreBtn.textContent = 'Restore';
-    const restoreError = document.createElement('span');
-    restoreError.className = 'slop-restore-error';
-    restoreError.setAttribute('role', 'alert');
-    applyRestoreStatus(restoreBtn, restoreError, filteredRestoreStatuses.get(post));
-    restoreBtn.addEventListener('click', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      asyncHandler(() => restorePostSnapshot(post, restoreBtn, restoreError))();
-    });
-    actions.appendChild(restoreBtn);
-    actions.appendChild(restoreError);
-    body.appendChild(actions);
-
-    postRow.appendChild(body);
-
-    // Wrap in a real <a> so middle-click / ctrl-click open in new tab natively
-    if (postContent.postUrl) {
-      const link = document.createElement('a');
-      link.href = postContent.postUrl;
-      link.className = 'slop-post-link';
-      link.addEventListener('click', (e) => {
-        if ((e.target as Element).closest('button, [role="button"], .slop-restore, .slop-post-actions')) {
-          e.preventDefault();
-        }
-      });
-      link.appendChild(postRow);
-      wrapper.appendChild(link);
-    } else {
-      wrapper.appendChild(postRow);
-    }
-
-    // Keep interactive details outside the post link so selecting text or
-    // opening the disclosure cannot navigate to X.
-    wrapper.appendChild(createClassificationDetails(post.classification, postContent.postUrl, () => strictFilterPhrases));
-    postsContainer.appendChild(wrapper);
-  });
-}
-
-async function restorePostSnapshot(post: FilteredPost, button: HTMLButtonElement, errorEl: HTMLElement): Promise<void> {
+async function restorePostSnapshot(post: FilteredPost): Promise<void> {
   const key = filteredPostKey(post);
   post = filteredPosts.find(entry => filteredPostKey(entry) === key) || post;
-  if (filteredRestoreStatuses.get(post)?.pending || button.disabled) return;
+  if (filteredRestoreStatuses.get(post)?.pending) return;
   const targets = _deps.findPosts().filter(article => {
     const content = _deps.extractPostContent(article);
     return post.post.postUrl
@@ -1763,8 +750,7 @@ async function restorePostSnapshot(post: FilteredPost, button: HTMLButtonElement
   });
   const status: RestoreStatus = { pending: true };
   filteredRestoreStatuses.set(post, status);
-  applyRestoreStatus(button, errorEl, status);
-  refreshRestoreControls(status);
+  panel?.refresh();
   try {
     const response: { success?: boolean; error?: string } | undefined = await chrome.runtime.sendMessage({
       type: 'overrideCacheEntry', post: post.evaluationText, shouldHide: false,
@@ -1811,7 +797,7 @@ async function restorePostSnapshot(post: FilteredPost, button: HTMLButtonElement
         filteredPosts.splice(index, 1);
       }
       filteredPostKeys.delete(key);
-      refreshFilteredPostsView();
+      panel?.refresh();
     }
     filteredRestoreStatuses.delete(post);
   } catch (err) {
@@ -1853,7 +839,7 @@ async function restorePostSnapshot(post: FilteredPost, button: HTMLButtonElement
   } finally {
     for (const target of targets) target.settlePersistence();
     status.pending = false;
-    refreshRestoreControls(status);
+    panel?.refresh();
   }
 }
 
@@ -1879,8 +865,7 @@ export function storeFilteredPost(article: HTMLElement, contentObj: PostContent,
       filteredPosts[index] = replacement;
       if (status && !userOverride) filteredRestoreStatuses.set(replacement, status);
       filteredRestoreStatuses.delete(previous);
-      refreshRestoreControls();
-      refreshPhrasePopover();
+      panel?.refresh();
     }
     return; // Already stored
   }
@@ -1897,18 +882,13 @@ export function storeFilteredPost(article: HTMLElement, contentObj: PostContent,
     classification: classificationSnapshot,
     timestamp: Date.now()
   });
-  let evictedSnapshot = false;
   while (filteredPosts.length > MAX_FILTERED_POSTS) {
     const evicted = filteredPosts.shift()!;
     filteredPostKeys.delete(filteredPostKey(evicted));
     filteredRestoreStatuses.delete(evicted);
-    evictedSnapshot = true;
-  }
-  if (evictedSnapshot) {
     if (_deps.adapter.virtualized) releaseUnmatchedPermalinks(_deps.findPosts());
-    refreshFilteredPostsView();
   }
-  else updateFilteredTabCount();
+  panel?.refresh();
 }
 
 // ==================== Verification Bars ====================
@@ -1975,21 +955,6 @@ export function markPostVerified(article: HTMLElement) {
   _deps.pendingPosts.delete(article);
   delete article.dataset.pendingStartTime;
   clearPendingDimTimer(article);
-}
-
-export function restoreVerificationBars() {
-  const posts = _deps.findPosts();
-  posts.forEach(article => {
-    if (_deps.processedPosts.has(article) && _deps.postReasonings.has(article)) {
-      const stored = _deps.postReasonings.get(article)!;
-      if (!stored.shouldHide) {
-        const existingBar = article.querySelector('.post-verification-bar');
-        if (!existingBar) {
-          markPostVerified(article);
-        }
-      }
-    }
-  });
 }
 
 // ==================== Post Hiding ====================
@@ -2061,11 +1026,7 @@ export async function bouncePost(article: HTMLElement, content: PostContent, phr
       completeDecisionPersistence(persistence, 'canceled', previous);
       return false;
     }
-    const warning = filterLimitWarning(descriptions, phrase);
-    if (warning) {
-      showCategoryLimitWarning(warning);
-      throw new Error(warning);
-    }
+    if (!hasRoomFor(descriptions, phrase)) throw new Error(NO_ROOM);
     if (evaluationText == null) throw new Error('Could not extract post data from store. Try Bounce again.');
     if (_deps.adapter.virtualized && ownWords(evaluationText) === 0) {
       syncBounceButton(article, { identity, hasWords: false });
@@ -2093,8 +1054,6 @@ export async function bouncePost(article: HTMLElement, content: PostContent, phr
     const scoredPredecessor = predecessor && !predecessor.userOverride && previousReasoning?.scores?.length;
     completeDecisionPersistence(persistence, 'failed', scoredPredecessor
       ? { decision: predecessor, reasoning: previousReasoning } : {});
-    if (err instanceof Error && err.message === 'Filter phrases exceed the 1000-character limit.') showCategoryLimitWarning();
-    if (err instanceof Error && err.message === MAX_FILTERS_WARNING) showCategoryLimitWarning(MAX_FILTERS_WARNING);
     console.error('[Bouncer] Bounce action error:', err);
     // A failed durable write must not leave a pretend-success hidden post.
     if (isPostIdentityCurrent(_deps.adapter, article, identity) && getPostDecision(article) === manualDecision) {
@@ -2363,36 +1322,6 @@ function handleOutsideClick(e: MouseEvent) {
   }
 }
 
-function showCategoryLimitWarning(message = CATEGORY_LIMIT_WARNING) {
-  // Keep the same limit warning beside both filter entry controls and Bounce.
-  const containers = [filterPhrasesContainer, bottomFilterContainer, mobileFilterContainer,
-    ...document.querySelectorAll<HTMLElement>('.ff-bounce-tooltip-content')].filter(Boolean) as HTMLElement[];
-  for (const container of containers) {
-    // Don't add duplicate warnings
-    const existing = container.querySelector('.ff-category-limit-warning');
-    if (existing) { existing.textContent = message; continue; }
-    const warning = document.createElement('div');
-    warning.className = 'ff-category-limit-warning';
-    warning.setAttribute('role', 'alert');
-    warning.textContent = message;
-    const actionsRow = container.querySelector('.filter-phrases-actions, .ff-bounce-actions');
-    if (actionsRow) {
-      actionsRow.parentNode!.insertBefore(warning, actionsRow);
-    }
-    // Remove when user types or clicks elsewhere
-    const input = container.querySelector<HTMLInputElement>('.filter-phrases-input, .ff-bounce-input');
-    if (input) {
-      const dismiss = () => {
-        warning.remove();
-        input.removeEventListener('input', dismiss);
-        input.removeEventListener('blur', dismiss);
-      };
-      input.addEventListener('input', dismiss);
-      input.addEventListener('blur', dismiss);
-    }
-  }
-}
-
 // ==================== Context Menu ====================
 
 const contextMenuArticles = new WeakSet<HTMLElement>();
@@ -2457,136 +1386,7 @@ async function fetchReasoningIfNeeded(article: HTMLElement) {
   }
 }
 
-// ==================== DOM Mutation Handler ====================
-
-// ==================== Bounce Label Entry ====================
-
-let bounceComposerId = 0;
-
-/** This form records only the label the user enters or selects. */
-export function createBounceComposer(
-  container: HTMLElement,
-  onBounce: (phrase: string) => void | Promise<boolean>,
-  onCancel: () => void,
-  loadExistingFilters: () => Promise<string[]> = () => Promise.resolve([]),
-): { focus: () => void } {
-  const form = document.createElement('form');
-  form.className = 'ff-bounce-form';
-  const label = document.createElement('label');
-  label.className = 'ff-bounce-label';
-  label.textContent = 'Filter label';
-  const input = document.createElement('input');
-  input.type = 'text';
-  input.className = 'ff-bounce-input';
-  input.placeholder = 'What should Bouncer hide?';
-  input.required = true;
-  input.id = `bouncer-filter-label-${++bounceComposerId}`;
-  label.htmlFor = input.id;
-  const guidance = document.createElement('p');
-  guidance.className = 'filter-label-guidance';
-  guidance.id = `${input.id}-guidance`;
-  guidance.textContent = FILTER_LABEL_GUIDANCE;
-  input.setAttribute('aria-describedby', guidance.id);
-  const actions = document.createElement('div');
-  actions.className = 'ff-bounce-actions';
-  const bounce = document.createElement('button');
-  bounce.type = 'submit';
-  bounce.className = 'ff-bounce-confirm';
-  bounce.textContent = 'Bounce';
-  bounce.disabled = true;
-  const cancel = document.createElement('button');
-  cancel.type = 'button';
-  cancel.className = 'ff-bounce-cancel';
-  cancel.textContent = 'Cancel';
-  actions.append(bounce, cancel);
-  const missed = document.createElement('button');
-  missed.type = 'button';
-  missed.className = 'ff-missed-link';
-  missed.textContent = 'Bouncer missed an existing filter?';
-  const filters = document.createElement('div');
-  filters.className = 'ff-existing-filters';
-  filters.hidden = true;
-  filters.setAttribute('aria-live', 'polite');
-  missed.setAttribute('aria-expanded', 'false');
-  const error = document.createElement('div');
-  error.className = 'ff-bounce-error';
-  error.hidden = true;
-  error.setAttribute('role', 'alert');
-  form.append(label, input, guidance, error, actions, missed, filters);
-  container.replaceChildren(form);
-  let submitting = false;
-  const updateInput = () => { input.setCustomValidity(''); error.hidden = true; bounce.disabled = submitting || !input.value.trim(); };
-  const setSubmitting = (pending: boolean) => {
-    submitting = pending;
-    input.disabled = pending;
-    cancel.disabled = pending;
-    missed.disabled = pending;
-    filters.querySelectorAll<HTMLButtonElement>('button').forEach(button => { button.disabled = pending; });
-    bounce.disabled = pending || !input.value.trim();
-  };
-  const showFailure = () => {
-    if (!container.isConnected || container.querySelector('.ff-category-limit-warning')) return;
-    error.textContent = 'Couldn’t save this filter. Try again.';
-    error.hidden = false;
-  };
-  input.addEventListener('input', updateInput);
-  input.addEventListener('click', event => event.stopPropagation());
-  form.addEventListener('submit', event => {
-    event.preventDefault();
-    event.stopPropagation();
-    if (submitting) return;
-    const phrase = input.value.trim();
-    if (!phrase) {
-      input.setCustomValidity('Enter a filter label.');
-      input.reportValidity();
-      return;
-    }
-    error.hidden = true;
-    setSubmitting(true);
-    void (async () => {
-      try {
-        if (await onBounce(phrase) === false) showFailure();
-      } catch {
-        showFailure();
-      } finally {
-        setSubmitting(false);
-      }
-    })();
-  });
-  cancel.addEventListener('click', event => { event.stopPropagation(); onCancel(); });
-  let filtersRead = 0;
-  missed.addEventListener('click', event => {
-    event.stopPropagation();
-    filters.hidden = !filters.hidden;
-    missed.setAttribute('aria-expanded', String(!filters.hidden));
-    const read = ++filtersRead;
-    if (filters.hidden) return;
-    filters.replaceChildren();
-    void loadExistingFilters().then(phrases => {
-      if (read !== filtersRead) return;
-      const heading = document.createElement('span');
-      heading.className = 'ff-existing-filters-label';
-      heading.textContent = phrases.length ? 'Which filter should have matched?' : 'No saved filters yet. Enter a label above.';
-      filters.appendChild(heading);
-      [...new Set(phrases)].forEach(phrase => {
-        const choice = document.createElement('button');
-        choice.type = 'button';
-        choice.className = 'ff-existing-filter';
-        choice.textContent = phrase;
-        choice.addEventListener('click', choiceEvent => {
-          choiceEvent.stopPropagation();
-          input.value = phrase;
-          updateInput();
-          input.focus();
-        });
-        filters.appendChild(choice);
-      });
-    }).catch(() => {
-      if (read === filtersRead) filters.textContent = 'Couldn’t read your filters. Close and reopen this list to try again.';
-    });
-  });
-  return { focus: () => input.focus({ preventScroll: true }) };
-}
+// ==================== Bounce Button ====================
 
 export function removeBounceControls() {
   document.querySelectorAll('.ff-bounce-tooltip').forEach(removeBounceTooltip);
@@ -2619,11 +1419,22 @@ export function syncBounceButton(article: HTMLElement, checked?: BounceEligibili
     return;
   }
 
+  // Not a <button>: legacy X's Share is found as the bar's last untagged one.
   const btn = document.createElement('div');
   btn.className = 'ff-bounce-button';
   btn.setAttribute('role', 'button');
-  btn.title = 'Bounce this tweet';
-  btn.replaceChildren(parseHTML(`<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/><path d="M5 6v13a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V6"/><line x1="10" y1="10" x2="10" y2="17"/><line x1="14" y1="10" x2="14" y2="17"/></svg>`));
+  btn.setAttribute('aria-label', 'Bounce');
+  btn.setAttribute('aria-haspopup', 'dialog');
+  btn.setAttribute('aria-expanded', 'false');
+  btn.tabIndex = 0;
+  btn.title = 'Bounce';
+  btn.replaceChildren(ropeIcon(18));
+  btn.addEventListener('keydown', event => {
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (!event.repeat) btn.click();
+  });
 
   _deps.adapter.insertActionButton(article, btn);
 
@@ -2652,14 +1463,17 @@ export function syncBounceButton(article: HTMLElement, checked?: BounceEligibili
     // any overflow:hidden ancestors in Twitter's DOM
     const tooltip = document.createElement('div');
     tooltip.className = 'ff-bounce-tooltip';
+    tooltip.setAttribute('role', 'dialog');
+    tooltip.setAttribute('aria-label', 'Bounce as');
     const tooltipContent = document.createElement('div');
     tooltipContent.className = 'ff-bounce-tooltip-content';
     tooltip.appendChild(tooltipContent);
     document.body.appendChild(tooltip);
     btnTooltip = tooltip;
+    btn.setAttribute('aria-expanded', 'true');
 
-    // Keep the tooltip inside both viewport axes. A ResizeObserver reruns this
-    // when the local existing-filter chooser changes its dimensions.
+    // Keep the menu inside both viewport axes. A ResizeObserver reruns this
+    // when an error line changes its height.
     const positionTooltip = () => {
       if (!tooltip.isConnected || !btn.isConnected) return;
       const btnRect = btn.getBoundingClientRect();
@@ -2677,22 +1491,9 @@ export function syncBounceButton(article: HTMLElement, checked?: BounceEligibili
         viewportHeight,
       );
       tooltip.style.position = 'fixed';
-      tooltip.style.left = '';
-      tooltip.style.right = '';
-      tooltip.classList.remove('ff-bounce-tooltip--align-left', 'ff-bounce-tooltip--align-center');
-      tooltip.style.removeProperty('--ff-notch-x');
-      if (horizontal.alignment === 'right') {
-        tooltip.style.right = `${horizontal.right}px`;
-      } else {
-        tooltip.style.left = `${horizontal.left}px`;
-        tooltip.classList.add(`ff-bounce-tooltip--align-${horizontal.alignment}`);
-        if (horizontal.notchX !== undefined) {
-          tooltip.style.setProperty('--ff-notch-x', `${horizontal.notchX}px`);
-        }
-      }
-      tooltip.style.bottom = '';
-      tooltip.style.top = `${vertical.top}px`;
-      tooltip.classList.toggle('ff-bounce-tooltip--flipped', vertical.flipped);
+      tooltip.style.right = horizontal.right === undefined ? '' : `${horizontal.right}px`;
+      tooltip.style.left = horizontal.left === undefined ? '' : `${horizontal.left}px`;
+      tooltip.style.top = `${vertical}px`;
     };
 
     let positionFrame: number | null = null;
@@ -2711,7 +1512,6 @@ export function syncBounceButton(article: HTMLElement, checked?: BounceEligibili
     const identityObserver = new MutationObserver(() => {
       const currentPostKey = `${_deps.adapter.getPostUrl(article) || ''}\n${formatPostForEvaluation(_deps.extractPostContent(article))}`;
       if (btn.isConnected && currentPostKey === openedPostKey) return;
-      btn.title = 'Bounce this tweet';
       removeTooltip();
     });
     identityObserver.observe(_deps.adapter.getPostContainer(article), {
@@ -2740,9 +1540,19 @@ export function syncBounceButton(article: HTMLElement, checked?: BounceEligibili
       ? null
       : new ResizeObserver(schedulePosition);
     resizeObserver?.observe(tooltip);
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      removeTooltip();
+      btn.focus({ preventScroll: true });
+    };
     window.addEventListener('scroll', onViewportChange, true);
     window.addEventListener('resize', onViewportChange);
+    window.addEventListener('keydown', onEscape, true);
     bounceTooltipCleanup.set(tooltip, () => {
+      btn.setAttribute('aria-expanded', 'false');
+      window.removeEventListener('keydown', onEscape, true);
       window.removeEventListener('scroll', onViewportChange, true);
       window.removeEventListener('resize', onViewportChange);
       resizeObserver?.disconnect();
@@ -2751,28 +1561,26 @@ export function syncBounceButton(article: HTMLElement, checked?: BounceEligibili
       positionFrame = null;
     });
 
-    const composer = createBounceComposer(tooltipContent, async phrase => {
-      const isCurrent = () => tooltip.isConnected && canBounce(article)
-        && `${_deps.adapter.getPostUrl(article) || ''}\n${formatPostForEvaluation(_deps.extractPostContent(article))}` === openedPostKey;
-      if (!isCurrent()) { removeTooltip(); return false; }
-      const descriptions = await getDescriptions(_deps.descriptionsKey);
-      if (!isCurrent()) { removeTooltip(); return false; }
-      const warning = filterLimitWarning(descriptions, phrase);
-      if (warning) {
-        showCategoryLimitWarning(warning);
-        schedulePosition();
-        return false;
-      }
-      const saved = await bouncePost(article, content, phrase);
-      if (saved) removeTooltip();
-      else schedulePosition();
-      return saved;
-    }, removeTooltip, () => getDescriptions(_deps.descriptionsKey));
+    const isCurrent = () => tooltip.isConnected && canBounce(article)
+      && `${_deps.adapter.getPostUrl(article) || ''}\n${formatPostForEvaluation(_deps.extractPostContent(article))}` === openedPostKey;
+    const scores = new Map(_deps.postReasonings.get(article)?.scores?.map(({ label, score }) => [label, score]));
+    const likeliest = [...savedFilterPhrases].sort((a, b) => (scores.get(b) ?? -1) - (scores.get(a) ?? -1));
+    const menu = createBounceMenu(tooltipContent, likeliest, likeliest.length < MAX_ACTIVE_FILTERS, async phrase => {
+      const hasRoom = async () => hasRoomFor(await getDescriptions(_deps.descriptionsKey), phrase);
+      if (!isCurrent()) { removeTooltip(); return; }
+      const room = await hasRoom();
+      if (!isCurrent()) { removeTooltip(); return; }
+      if (!room) { menu.fail(NO_ROOM); return; }
+      if (await bouncePost(article, content, phrase)) { removeTooltip(); return; }
+      // Another tab can fill the list between that check and the save.
+      const message = await hasRoom() ? 'Couldn’t save. Try again.' : NO_ROOM;
+      if (isCurrent()) menu.fail(message); else removeTooltip();
+    });
     // Place the box before focusing its field. Unplaced, it sits in the page
     // flow at the end of <body>, so focusing it scrolled the feed away and
     // the scroll handler then closed the box.
     positionTooltip();
-    composer.focus();
+    menu.focus();
   });
 
   // Outside-click tooltip dismissal is handled by a single module-level
@@ -2799,7 +1607,7 @@ export function setupBounceTooltipCloser() {
   }, true);
 }
 
-// Hide bouncer sidebar when Twitter's search suggestions menu is open (so it doesn't cover the dropdown)
+// Hide the box while Twitter's search suggestions are open, so it doesn't cover them.
 export function setupSearchBarHide() {
   // x-web's suggestions are a popover. Its form's second child is not the
   // legacy suggestions menu and can be populated even with search closed.
@@ -2808,41 +1616,6 @@ export function setupSearchBarHide() {
     const form = _deps.adapter.getSearchForm();
     const secondChild = form?.children[1];
     const menuOpen = secondChild && secondChild.innerHTML.trim() !== '';
-    if (filterPhrasesContainer) {
-      filterPhrasesContainer.style.display = menuOpen ? 'none' : '';
-    }
+    if (panel) panel.element.style.display = menuOpen && panelHome === 'column' ? 'none' : '';
   }).observe(document.body, { childList: true, subtree: true });
-}
-
-export function handleDOMMutation() {
-  // Check if containers were disconnected
-  if (filterPhrasesContainer && !filterPhrasesContainer.isConnected) {
-    filterPhrasesContainer = null;
-    filteredTabActive = false;
-  }
-  if (bottomFilterContainer && !bottomFilterContainer.isConnected) {
-    bottomFilterContainer = null;
-    bottomFilterExpanded = true;
-  }
-  if (mobileFilterContainer && !mobileFilterContainer.isConnected) {
-    mobileFilterContainer = null;
-  }
-  // Inject filter phrases input if not present
-  if (!filterPhrasesContainer && document.querySelector(_deps.adapter.selectors.sidebar)) {
-    injectFilterPhrasesInput();
-  } else {
-    updateSidebarFilterVisibility();
-  }
-  // Inject bottom filter box if not present
-  if (!bottomFilterContainer) {
-    injectBottomFilterBox();
-  } else {
-    updateBottomFilterVisibility();
-  }
-  // Inject mobile filter box if not present
-  if (!mobileFilterContainer && document.querySelector(_deps.adapter.selectors.nav)) {
-    injectMobileFilterBox();
-  } else {
-    updateMobileFilterVisibility();
-  }
 }

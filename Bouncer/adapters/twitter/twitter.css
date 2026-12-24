@@ -25,14 +25,6 @@ html[data-app-version] [data-engagement-action="share"] + .ff-bounce-button {
   top: 72px;
 }
 
-/* A phone-width X keeps its tab bar and compose button in this corner. */
-@media (max-width: 499px) {
-  .bouncer-box--corner {
-    bottom: 136px;
-    --b-outside: 152px;
-  }
-}
-
 /* Ensure Twitter's BottomBar maintains full opacity during post processing */
 div[data-testid="BottomBar"] {
   opacity: 1 !important;

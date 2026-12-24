@@ -500,10 +500,12 @@ html.twitter-dark :is(.bouncer-box, .ff-bounce-tooltip, .ff-bounce-button) {
   z-index: -1;
 }
 
+/* Above X's own buttons in this corner: Grok and chat, or on a phone-width
+   page the tab bar and compose button. */
 .bouncer-box--corner {
   position: fixed;
   right: 16px;
-  bottom: 16px;
+  bottom: 136px;
   z-index: 9999;
 }
 
@@ -526,7 +528,7 @@ html.twitter-dark :is(.bouncer-box, .ff-bounce-tooltip, .ff-bounce-button) {
 .bouncer-status,
 .bouncer-foot { flex: none; }
 
-.bouncer-box--corner { --b-outside: 32px; }
+.bouncer-box--corner { --b-outside: 152px; }
 
 .bouncer-box--corner .bouncer-card {
   box-shadow: 0 6px 24px rgba(0, 0, 0, 0.2);

@@ -6,8 +6,8 @@
 
 **Heal your feed.** Bouncer filters unwanted posts from Twitter/X. Add up to ten
 filters describing what posts do or are about, such as “crypto” or “posts asking
-for likes or reposts.” Bouncer hides matching posts and shows their matched
-phrases in **View filtered**.
+for likes or reposts.” Bouncer hides matching posts and keeps them, with their
+scores, in one line under X's search box.
 
 This AGPL-3.0 fork of [imbue-ai/bouncer](https://github.com/imbue-ai/bouncer)
 runs on macOS in Brave or Chrome. Its fixed text-only classifier is
@@ -44,10 +44,13 @@ The operator manages Llama.app, its settings and model files.
 
 ## Everyday use
 
-Use **Bounce** to enter a label describing what to hide, then confirm to add
-the filter and hide that post. If an existing filter should have matched, use
-the missed-filter action and choose it. **Restore** makes a hidden post visible
-again. These manual decisions and compatible cached decisions work without
+Click the line under X's search box to open your filters. Click a filter to
+change its strictness, remove it or see what it hid. Click a hidden post for its
+text and scores. **Restore** makes it visible again. In a narrow window, the line
+becomes a small tab in the corner.
+
+Point at a post and click its rope icon to **Bounce** it, then pick a filter or
+type a new one. The post hides at once. These manual decisions and compatible cached decisions work without
 model inference.
 
 Llama.app loads the model when classification needs it. If a request fails or
@@ -58,8 +61,7 @@ Tone filters can overhide or miss posts. Plain descriptions worked better than
 short tone labels in the recorded evaluation; [quality and limits](docs/models.md#quality-and-limits)
 records the results and their boundaries.
 
-Click a filter phrase to choose **Standard** (the default) or **Strict** for
-that filter. Strict hides fewer posts and may miss more matches. Standard uses
+Each filter is **Standard** (the default) or **Strict**. Strict hides fewer posts and may miss more matches. Standard uses
 a probability cutoff of `0.290813258948728`; Strict uses `0.72`. For posts with
 at most three own words, excluding http(s) links and @handles, the cutoff is
 `max(filter cutoff, 0.70)`. See

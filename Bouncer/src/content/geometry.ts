@@ -12,10 +12,8 @@ export function postViewportPriority(
 }
 
 export interface TooltipHorizontalPosition {
-  alignment: 'right' | 'left' | 'center';
   left?: number;
   right?: number;
-  notchX?: number;
 }
 
 export function tooltipHorizontalPosition(
@@ -29,36 +27,16 @@ export function tooltipHorizontalPosition(
   const effectiveTooltipWidth = Math.min(Math.max(0, tooltipWidth), availableWidth);
 
   if (button.right - effectiveTooltipWidth >= margin) {
-    return {
-      alignment: 'right',
-      right: Math.max(margin, viewportWidth - button.right),
-    };
+    return { right: Math.max(margin, viewportWidth - button.right) };
   }
   if (button.left + effectiveTooltipWidth <= viewportWidth - margin) {
-    return {
-      alignment: 'left',
-      left: Math.max(margin, button.left),
-    };
+    return { left: Math.max(margin, button.left) };
   }
 
   const buttonCenter = button.left + button.width / 2;
   const idealLeft = buttonCenter - effectiveTooltipWidth / 2;
   const maxLeft = Math.max(margin, viewportWidth - margin - effectiveTooltipWidth);
-  const left = Math.min(Math.max(margin, idealLeft), maxLeft);
-  const notchInset = 12;
-  const notchWidth = 10;
-  const rawNotchX = buttonCenter - left - notchWidth / 2;
-  const maxNotchX = Math.max(notchInset, effectiveTooltipWidth - notchInset - notchWidth);
-  return {
-    alignment: 'center',
-    left,
-    notchX: Math.min(Math.max(notchInset, rawNotchX), maxNotchX),
-  };
-}
-
-export interface TooltipVerticalPosition {
-  top: number;
-  flipped: boolean;
+  return { left: Math.min(Math.max(margin, idealLeft), maxLeft) };
 }
 
 export function tooltipContentMaxHeight(
@@ -69,29 +47,22 @@ export function tooltipContentMaxHeight(
   return Math.max(0, viewportHeight - edgeMargin * 2 - outerBorder);
 }
 
+/** Below the button, so the post stays readable, unless only above has room. */
 export function tooltipVerticalPosition(
   button: Pick<DOMRect, 'top' | 'bottom'>,
   tooltipHeight: number,
   viewportHeight: number,
-  gap = 8,
+  gap = 4,
   edgeMargin = 8,
-): TooltipVerticalPosition {
+): number {
   const margin = Math.min(edgeMargin, Math.max(0, viewportHeight / 2));
   const height = Math.max(0, tooltipHeight);
-  const aboveTop = button.top - gap - height;
-  const belowTop = button.bottom + gap;
-
-  if (aboveTop >= margin) return { top: aboveTop, flipped: false };
-  if (belowTop + height <= viewportHeight - margin) {
-    return { top: belowTop, flipped: true };
-  }
-
-  const maxTop = Math.max(margin, viewportHeight - margin - height);
+  const above = button.top - gap - height;
+  const below = button.bottom + gap;
+  if (below + height <= viewportHeight - margin) return below;
+  if (above >= margin) return above;
   const roomAbove = button.top - gap - margin;
   const roomBelow = viewportHeight - margin - gap - button.bottom;
-  const preferredTop = roomBelow > roomAbove ? belowTop : aboveTop;
-  return {
-    top: Math.min(Math.max(margin, preferredTop), maxTop),
-    flipped: roomBelow > roomAbove,
-  };
+  const maxTop = Math.max(margin, viewportHeight - margin - height);
+  return Math.min(Math.max(margin, roomBelow >= roomAbove ? below : above), maxTop);
 }

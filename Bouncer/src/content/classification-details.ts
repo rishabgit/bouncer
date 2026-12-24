@@ -3,6 +3,45 @@ import { DECISION_MODEL, decideMatches } from '../shared/decision-model';
 import { asyncHandler } from '../shared/async';
 
 /** Only request/decision data belongs in the export, never display metadata. */
+export function classificationJson(
+  classification: ClassificationDetails | undefined,
+  postUrl: string | null,
+  strictPhrases: readonly string[],
+): string {
+  return JSON.stringify({
+    bouncerVersion: chrome.runtime.getManifest().version,
+    model: classification?.model ?? DECISION_MODEL.id,
+    templateId: DECISION_MODEL.templateId,
+    postUrl,
+    textSent: classification?.textSent ?? null,
+    scores: decideMatches(classification?.scores ?? [], classification?.textSent, strictPhrases).scores
+      .map(({ label, score, cutoff, strict, matched }) => ({ label, score, cutoff, strict, matched })),
+    classifiedAt: classification?.timestamp ?? null,
+  }, null, 2);
+}
+
+/** Copy, or leave the text selected in `host` when the page has no clipboard. */
+export async function copyOrSelect(text: string, host: Element): Promise<boolean> {
+  let fallback = host.querySelector<HTMLTextAreaElement>('.classification-copy-fallback');
+  try {
+    await navigator.clipboard.writeText(text);
+    fallback?.remove();
+    return true;
+  } catch {
+    if (!fallback) {
+      fallback = document.createElement('textarea');
+      fallback.className = 'classification-copy-fallback';
+      fallback.readOnly = true;
+      fallback.setAttribute('aria-label', 'Copy the selected text');
+      host.appendChild(fallback);
+    }
+    fallback.value = text;
+    fallback.focus();
+    fallback.select();
+    return false;
+  }
+}
+
 export function createClassificationDetails(
   classification: ClassificationDetails | undefined,
   postUrl: string | null,
@@ -53,38 +92,17 @@ export function createClassificationDetails(
   const status = document.createElement('span');
   status.className = 'classification-copy-status';
   status.setAttribute('role', 'status');
-  let fallback: HTMLTextAreaElement | undefined;
   copy.addEventListener('click', asyncHandler(async () => {
     renderScores();
-    const scores = currentScores().map(({ label, score, cutoff, strict, matched }) => ({ label, score, cutoff, strict, matched }));
-    const json = JSON.stringify({
-      bouncerVersion: chrome.runtime.getManifest().version,
-      model: classification?.model ?? DECISION_MODEL.id,
-      templateId: DECISION_MODEL.templateId,
-      postUrl,
-      textSent: classification?.textSent ?? null,
-      scores,
-      classifiedAt: classification?.timestamp ?? null,
-    }, null, 2);
+    const json = classificationJson(classification, postUrl, typeof strictPhrases === 'function' ? strictPhrases() : strictPhrases);
     copy.disabled = true;
     try {
-      await navigator.clipboard.writeText(json);
-      status.textContent = 'Copied';
-      if (fallback) fallback.hidden = true;
-      setTimeout(() => { status.textContent = ''; }, 1500);
-    } catch {
-      if (!fallback) {
-        fallback = document.createElement('textarea');
-        fallback.className = 'classification-copy-fallback';
-        fallback.readOnly = true;
-        fallback.setAttribute('aria-label', 'Details JSON — copy the selected text');
-        details.appendChild(fallback);
+      if (await copyOrSelect(json, details)) {
+        status.textContent = 'Copied';
+        setTimeout(() => { status.textContent = ''; }, 1500);
+      } else {
+        status.textContent = 'Copy the selected JSON.';
       }
-      fallback.hidden = false;
-      fallback.value = json;
-      fallback.focus();
-      fallback.select();
-      status.textContent = 'Copy the selected JSON.';
     } finally {
       copy.disabled = false;
     }

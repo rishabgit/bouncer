@@ -1,6 +1,6 @@
 /** @vitest-environment happy-dom */
 import { describe, expect, it, vi } from 'vitest';
-import { createModelLoadingCoordinator, modelStatusView } from '../../src/content/ui.js';
+import { createModelLoadingCoordinator } from '../../src/content/ui.js';
 import type { LocalModelStatus } from '../../src/types.js';
 
 const status = (state: LocalModelStatus['state'], revision: number): LocalModelStatus => ({ state, revision, message: '' });
@@ -93,22 +93,6 @@ describe('model status initialization', () => {
     expect(render).toHaveBeenLastCalledWith({ state: 'checking', message: 'Checking Llama.app…', revision: 7 });
     coordinator.handleChanges({ nativeModelStatus: { newValue: status('ready', 8) } });
     expect(render).toHaveBeenLastCalledWith(status('ready', 8));
-  });
-});
-
-describe('feed model status', () => {
-  it('keeps healthy readiness quiet', () => {
-    expect(modelStatusView(status('ready', 1))).toBeNull();
-  });
-
-  it('shows checking without a made-up percentage or duration', () => {
-    expect(modelStatusView(status('checking', 1))).toEqual({
-      body: 'Checking Llama.app…', variant: 'progress', dismissible: false,
-    });
-  });
-
-  it.each(['unavailable', 'missing_model', 'settings_required', 'error'] as const)('shows a dismissible warning for %s', state => {
-    expect(modelStatusView(status(state, 1))).toMatchObject({ variant: 'warning', dismissible: true });
   });
 });
 

@@ -1,4 +1,4 @@
-// Shared toolbar and embedded settings for the fixed local classifier.
+// Toolbar settings for the fixed local classifier.
 import type { LocalModelStatus } from '../types';
 import { getStorage, setStorage } from '../shared/storage';
 import { DECISION_MODEL } from '../shared/decision-model';
@@ -32,29 +32,10 @@ if (typeof document !== 'undefined') {
 export async function init(): Promise<void> {
   if (initialized) return;
   initialized = true;
-  setupModalMode();
   setupStorageListener();
   setupControlListeners();
   render();
   await Promise.all([loadFilterReplies(), refreshStatus()]);
-}
-
-function setupModalMode(): void {
-  if (window.self === window.top) return;
-  document.body.classList.add('modal-mode');
-  const close = () => window.parent.postMessage({ type: 'closeSettingsModal' }, '*');
-  byId<HTMLButtonElement>('modalCloseBtn').addEventListener('click', close);
-  window.addEventListener('keydown', event => { if (event.key === 'Escape') close(); });
-  window.addEventListener('message', event => {
-    if (event.source !== window.parent) return;
-    const data = event.data as { type?: string; theme?: string } | null;
-    if (data?.type !== 'setTheme' || !['light', 'dim', 'dark'].includes(data.theme || '')) return;
-    document.body.classList.remove('light-mode', 'dim-mode', 'dark-mode');
-    document.body.classList.add(`${data.theme}-mode`);
-  });
-  const sendSize = () => window.parent.postMessage({ type: 'settingsResize', height: document.body.scrollHeight + 2 }, '*');
-  if (typeof ResizeObserver !== 'undefined') new ResizeObserver(sendSize).observe(document.body);
-  sendSize();
 }
 
 function acceptStatus(value: unknown): boolean {

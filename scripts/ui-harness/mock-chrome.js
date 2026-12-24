@@ -4,11 +4,19 @@
 //   bouncerHarness.classify = m => m.post.includes('price')
 //     ? { shouldHide: true, reasoning: 'harness', matches: ['crypto price hype'] }
 //     : { shouldHide: false, reasoning: 'harness', matches: [] };
+// ?filters=4 starts with that many filters, and ?hide scores posts by their
+// words so some hide. ?theme=dim or dark repaints the page as X does.
 (() => {
+  const query = new URLSearchParams(location.search);
+  const examples = ['crypto price hype', 'posts asking for likes or reposts', 'rude or demeaning posts', 'celebrity gossip',
+    'spoilers for new shows', 'football transfer rumours', 'productivity thread lists', 'daily word puzzle scores',
+    'airline complaints', 'posts about the weather'];
   const storage = {
+    // Only this survives a reload, to check that the box comes back as it was.
+    panelOpen: sessionStorage.panelOpen === 'true',
     enabled: true,
     nativeModelStatus: { state: 'ready', message: '', revision: 1 },
-    descriptions_twitter: ['crypto price hype'],
+    descriptions_twitter: examples.slice(0, Number(query.get('filters') ?? 1)),
     strictFilters_twitter: [],
   };
   const listeners = [];
@@ -20,6 +28,7 @@
       changes[key] = { oldValue: storage[key], newValue };
       storage[key] = newValue;
     }
+    if ('panelOpen' in values) sessionStorage.panelOpen = values.panelOpen;
     // chrome.storage delivers onChanged after the write resolves.
     setTimeout(() => listeners.forEach(listener => listener(changes, 'local')));
   }
@@ -42,11 +51,27 @@
     return true;
   }
 
+  function scoreByWords({ post }) {
+    const words = { 'crypto price hype': /price|100x/i, 'rude or demeaning posts': /late|lol/i };
+    const scores = storage.descriptions_twitter.map((label, index) => ({
+      label, score: words[label]?.test(post) ? 0.5 + (post.length % 50) / 100 : (post.length * (index + 3) % 25) / 100,
+    }));
+    const cutoff = label => storage.strictFilters_twitter.includes(label) ? 0.72 : post.split(/\s+/).length <= 3 ? 0.7 : 0.29;
+    const matches = scores.filter(({ label, score }) => score >= cutoff(label)).map(({ label }) => label);
+    return { shouldHide: matches.length > 0, reasoning: matches.length ? `Matched: ${matches.join(', ')}` : 'No matching filters',
+      matches, category: matches.join(', ') || null, scores, textSent: post };
+  }
+
+  addEventListener('DOMContentLoaded', () => {
+    const paint = { dim: ['rgb(21, 32, 43)', 'rgb(247, 249, 249)'], dark: ['rgb(0, 0, 0)', 'rgb(231, 233, 234)'] }[query.get('theme')];
+    if (paint) [document.body.style.backgroundColor, document.body.style.color] = paint;
+  });
+
   const harness = {
     storage,
     messages,
     set: write,
-    classify: () => ({ shouldHide: false, reasoning: 'Harness keep', matches: [] }),
+    classify: query.has('hide') ? scoreByWords : () => ({ shouldHide: false, reasoning: 'Harness keep', matches: [] }),
   };
   window.bouncerHarness = harness;
 
@@ -57,6 +82,8 @@
       case 'clearSinglePost':
       case 'overrideCacheEntry':
         return { success: true };
+      case 'getLocalModelStatus':
+        return { success: true, status: storage.nativeModelStatus };
       case 'evaluatePost':
         return harness.classify(message);
       case 'bouncePost':

@@ -311,7 +311,7 @@ export function reconcileFilterStrictness(phrases: string[], strictPhrases: read
       postDetectorStates.delete(article);
       if (judged.shouldHide) {
         const content = _deps.extractPostContent(article);
-        storeFilteredPost(article, content, stored.reasoning, stored.rawResponse || '', stored.category || null,
+        storeFilteredPost(article, content, stored.reasoning, stored.category || null,
           judged.matches, false, decision.evaluationText || formatPostForEvaluation(content), stored);
         cancelScheduledFilteredHide(article);
         hides.push(article);
@@ -478,8 +478,9 @@ export function startPanel(open: boolean): void {
     setReplies: filterReplies => setStorage({ filterReplies }),
     restore: restorePostSnapshot,
     async checkModel() {
-      const response: { success?: boolean; error?: string } | undefined = await chrome.runtime.sendMessage({ type: 'getLocalModelStatus' });
+      const response: { success?: boolean; error?: string; status?: LocalModelStatus } | undefined = await chrome.runtime.sendMessage({ type: 'getLocalModelStatus' });
       if (!response?.success) throw new Error(response?.error || 'The model check did not complete.');
+      if (response.status?.state === 'ready') _deps.retryAllFailedPosts();
     },
     saveOpen(panelOpen) {
       setStorage({ panelOpen }).catch(err => console.error('[Bouncer] Failed to remember the panel:', err));
@@ -845,7 +846,7 @@ async function restorePostSnapshot(post: FilteredPost): Promise<void> {
 
 // ==================== Filtered Post Storage ====================
 
-export function storeFilteredPost(article: HTMLElement, contentObj: PostContent, reasoning: string, rawResponse = '', category: string | null = null, matches?: string[], userOverride?: boolean, evaluationText?: string, classification?: ClassificationDetails) {
+export function storeFilteredPost(article: HTMLElement, contentObj: PostContent, reasoning: string, category: string | null = null, matches?: string[], userOverride?: boolean, evaluationText?: string, classification?: ClassificationDetails) {
   // Use postUrl or content hash as dedup key
   const evalText = evaluationText ?? formatPostForEvaluation(contentObj);
   const key = contentObj.postUrl || evalText.substring(0, 200);
@@ -861,7 +862,7 @@ export function storeFilteredPost(article: HTMLElement, contentObj: PostContent,
     if (index !== -1) {
       const previous = filteredPosts[index];
       const status = filteredRestoreStatuses.get(previous);
-      const replacement = { ...previous, evaluationText: evaluationText ?? previous.evaluationText, reasoning, rawResponse, category, matches: matches ? [...matches] : undefined, userOverride, classification: classificationSnapshot };
+      const replacement = { ...previous, evaluationText: evaluationText ?? previous.evaluationText, reasoning, category, matches: matches ? [...matches] : undefined, userOverride, classification: classificationSnapshot };
       filteredPosts[index] = replacement;
       if (status && !userOverride) filteredRestoreStatuses.set(replacement, status);
       filteredRestoreStatuses.delete(previous);
@@ -875,7 +876,6 @@ export function storeFilteredPost(article: HTMLElement, contentObj: PostContent,
     post: contentObj,
     evaluationText: evalText,
     reasoning,
-    rawResponse,
     category: category || null,
     matches: matches ? [...matches] : undefined,
     userOverride,
@@ -1033,7 +1033,7 @@ export async function bouncePost(article: HTMLElement, content: PostContent, phr
       throw new Error('This post has no text of its own.');
     }
     if (!canBounce(article)) throw new Error('This page no longer supports Bounce.');
-    const storeSnapshot = () => storeFilteredPost(article, content, reasoning, '', phrase, matches, true, evaluationText);
+    const storeSnapshot = () => storeFilteredPost(article, content, reasoning, phrase, matches, true, evaluationText);
     if (!_deps.adapter.virtualized) storeSnapshot();
     persistence.state = 'writing';
     const response: { success?: boolean; error?: string } | undefined = await chrome.runtime.sendMessage({
@@ -1068,7 +1068,7 @@ export async function bouncePost(article: HTMLElement, content: PostContent, phr
           rememberPostDecision(article, restored.decision);
           _deps.postReasonings.set(article, restored.reasoning);
           if (restored.decision.shouldHide) {
-            storeFilteredPost(article, content, restored.reasoning.reasoning, restored.reasoning.rawResponse || '',
+            storeFilteredPost(article, content, restored.reasoning.reasoning,
               restored.reasoning.category || null, restored.decision.matches, false, predecessor.evaluationText, restored.reasoning);
             hidePost(article);
           } else if (!reconciledFilterPhrases || !hasScoresForFilters(restored.reasoning.scores, reconciledFilterPhrases)) {
@@ -1361,7 +1361,7 @@ async function fetchReasoningIfNeeded(article: HTMLElement) {
     const content = await _deps.adapter.extractPostContentFromStore(article);
     if (!content?.text.trim() || !isPostIdentityCurrent(_deps.adapter, article, identity)
         || getPostDecision(article) !== decision || _deps.postReasonings.has(article)) return;
-    const response: (ClassificationDetails & { found?: boolean; shouldHide?: boolean; reasoning?: string; rawResponse?: string; matches?: string[]; category?: string | null; userOverride?: boolean }) | undefined = await chrome.runtime.sendMessage({
+    const response: (ClassificationDetails & { found?: boolean; shouldHide?: boolean; reasoning?: string; matches?: string[]; category?: string | null; userOverride?: boolean }) | undefined = await chrome.runtime.sendMessage({
       type: 'getReasoning',
       post: formatPostForEvaluation(content)
     });
@@ -1371,7 +1371,6 @@ async function fetchReasoningIfNeeded(article: HTMLElement) {
       _deps.postReasonings.set(article, {
         shouldHide: response.shouldHide ?? false,
         reasoning: response.reasoning ?? '',
-        rawResponse: response.rawResponse ?? null,
         matches: response.matches,
         category: response.category,
         userOverride: response.userOverride,

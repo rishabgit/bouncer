@@ -19,7 +19,7 @@ beforeEach(async () => {
   pipeline.initPipeline(new Set([11]));
 });
 afterEach(async () => {
-  pipeline.setActiveTab(null);
+  pipeline.setActiveTabs([]);
   pipeline.clearTabQueue(11);
   pipeline.clearTabQueue(12);
   localEngine.teardown();
@@ -47,7 +47,7 @@ describe('real decision client through the serial post pipeline (mocked fetch on
     vi.stubGlobal('fetch', fetchMock);
     const post = 'A full post about birds and sports';
     const result = queue(post);
-    pipeline.setActiveTab(11);
+    pipeline.setActiveTabs([11]);
     await vi.advanceTimersByTimeAsync(0);
     await expect(result).resolves.toMatchObject({ shouldHide: true, matches: ['birds'], scores: [
       { label: 'birds', score: 0.5 }, { label: 'sports', score: 0.5 },
@@ -74,7 +74,7 @@ describe('real decision client through the serial post pipeline (mocked fetch on
     vi.stubGlobal('fetch', fetchMock);
     const post = 'Criticism of rudeness.\n' + 'more text '.repeat(600);
     const first = queue(post);
-    pipeline.setActiveTab(11);
+    pipeline.setActiveTabs([11]);
     await vi.advanceTimersByTimeAsync(0);
     const result = await first;
     expect(result).toMatchObject({ matches: ['excessive rudeness', 'spam, scams'], model: DECISION_MODEL.id,
@@ -87,7 +87,7 @@ describe('real decision client through the serial post pipeline (mocked fetch on
     const key = generateCacheKey(post);
     expect((storage.evaluationCache as Record<string, unknown>)[key]).toEqual(result);
 
-    pipeline.setActiveTab(null);
+    pipeline.setActiveTabs([]);
     localEngine.teardown();
     vi.resetModules();
     pipeline = await import('../../src/background/pipeline');
@@ -95,7 +95,7 @@ describe('real decision client through the serial post pipeline (mocked fetch on
     pipeline.initPipeline(new Set([11]));
     await pipeline.loadCache();
     const cached = queue(post);
-    pipeline.setActiveTab(11);
+    pipeline.setActiveTabs([11]);
     await vi.advanceTimersByTimeAsync(0);
     expect(await cached).toEqual({ ...result, cached: true });
     expect(fetchMock).toHaveBeenCalledTimes(2);
@@ -114,12 +114,12 @@ describe('real decision client through the serial post pipeline (mocked fetch on
     });
     vi.stubGlobal('fetch', fetchMock);
     const first = queue('current tab post about birds');
-    pipeline.setActiveTab(11);
+    pipeline.setActiveTabs([11]);
     await vi.advanceTimersByTimeAsync(0);
     expect(classifications).toBe(1);
     const epoch = localEngine.operationEpoch;
     const second = queue('new active tab post', 12);
-    pipeline.setActiveTab(12);
+    pipeline.setActiveTabs([12]);
     expect(localEngine.operationEpoch).toBe(epoch);
     expect(classifications).toBe(1);
     finishFirst(new Response(JSON.stringify({ answers: { f0: { type: 'noul', noul: 0.9 } } })));
@@ -146,7 +146,7 @@ describe('real decision client through the serial post pipeline (mocked fetch on
     vi.stubGlobal('fetch', fetchMock);
     const first = queue('first post remains visible');
     const second = queue('second post about birds');
-    pipeline.setActiveTab(11);
+    pipeline.setActiveTabs([11]);
     pipeline.scheduleBatch();
     await vi.advanceTimersByTimeAsync(failure === 'timeout' ? 25_000 : 0);
     const failed = await first;

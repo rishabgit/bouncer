@@ -174,7 +174,7 @@ describe('live content filter actions', () => {
   async function fillSnapshots(firstId: number, lastId: number, template: PostContent): Promise<void> {
     for (let id = firstId; id <= lastId; id++) {
       const content = { ...template, text: `Synthetic snapshot ${id}`, postUrl: `https://x.com/synthetic/status/${id}` };
-      ui.storeFilteredPost(document.createElement('article'), content, 'Synthetic matched rage', '', 'rage', ['rage']);
+      ui.storeFilteredPost(document.createElement('article'), content, 'Synthetic matched rage', 'rage', ['rage']);
     }
     await flush();
   }
@@ -534,7 +534,7 @@ describe('live content filter actions', () => {
     }
     function row(id: string, matches: string[], scores?: Array<{ label: string; score: number }>, textSent = 'A synthetic post with several words.', manual = false) {
       const content = canonicalXContent(id);
-      ui.storeFilteredPost(document.createElement('article'), content, 'Synthetic saved decision', '', matches.join(', '), matches, manual,
+      ui.storeFilteredPost(document.createElement('article'), content, 'Synthetic saved decision', matches.join(', '), matches, manual,
         content.text, scores ? { scores, textSent } : undefined);
     }
 
@@ -872,7 +872,7 @@ describe('live content filter actions', () => {
     const birdMatched = cutoff === DECISION_MODEL.cutoff;
     const timestamp = 1795551234567;
     evaluations[0].resolve({ shouldHide: true, reasoning: 'Matched', matches: birdMatched ? ['excessive rudeness', 'bird watching'] : ['excessive rudeness'],
-      scores, textSent, model: DECISION_MODEL.id, timestamp, cached, rawResponse: '{"answers":{"f0":{}}}',
+      scores, textSent, model: DECISION_MODEL.id, timestamp, cached,
     });
     await flush();
     openHiddenPosts();
@@ -969,11 +969,11 @@ describe('live content filter actions', () => {
     scores[0].score = 0.1;
     expect(ui.getFilteredPosts()[0].classification?.scores).toEqual([{ label: 'rage', score: 0.8 }]);
     const content = adapter.extractPostContent(article);
-    ui.storeFilteredPost(article, content, 'New classification', '', 'rage', ['rage'], false, content.text,
+    ui.storeFilteredPost(article, content, 'New classification', 'rage', ['rage'], false, content.text,
       { scores: [{ label: 'rage', score: 0.7 }], textSent: 'New state' });
     expect(ui.getFilteredPosts()[0].classification?.textSent).toBe('New state');
     expect(ui.getFilteredPosts()[0].classification?.scores).toEqual([{ label: 'rage', score: 0.7 }]);
-    ui.storeFilteredPost(article, content, 'Bounced by you', '', 'rage', ['rage'], true);
+    ui.storeFilteredPost(article, content, 'Bounced by you', 'rage', ['rage'], true);
     expect(ui.getFilteredPosts()[0].classification).toBeUndefined();
   });
 
@@ -1120,7 +1120,7 @@ describe('live content filter actions', () => {
     await fillSnapshots(2, 501, content);
     const oldestSurvivor = ui.getFilteredPosts()[0];
     const duplicate = ui.getFilteredPosts()[298];
-    ui.storeFilteredPost(document.createElement('article'), duplicate.post, 'Synthetic refreshed match', '', 'rage', ['rage']);
+    ui.storeFilteredPost(document.createElement('article'), duplicate.post, 'Synthetic refreshed match', 'rage', ['rage']);
 
     expect(ui.getFilteredPosts()).toHaveLength(500);
     expect(ui.getFilteredPosts()[0]).toBe(oldestSurvivor);
@@ -1128,7 +1128,7 @@ describe('live content filter actions', () => {
     expect(ui.getFilteredPosts()[298].reasoning).toBe('Synthetic refreshed match');
     expect(hiddenCount()).toBe('500 hidden');
 
-    ui.storeFilteredPost(original, content, 'Synthetic readmitted match', '', 'rage', ['rage']);
+    ui.storeFilteredPost(original, content, 'Synthetic readmitted match', 'rage', ['rage']);
     expect(ui.getFilteredPosts()).toHaveLength(500);
     expect(ui.getFilteredPosts()[0].post.postUrl).toBe('https://x.com/synthetic/status/3');
     expect(ui.getFilteredPosts().at(-1)?.post.postUrl).toBe(content.postUrl);
@@ -1136,7 +1136,7 @@ describe('live content filter actions', () => {
     expect(hiddenCount()).toBe('500 hidden');
     expect(adapter.getPostContainer(original).style.display).toBe('none');
 
-    ui.storeFilteredPost(original, content, 'Synthetic duplicate readmission', '', 'rage', ['rage']);
+    ui.storeFilteredPost(original, content, 'Synthetic duplicate readmission', 'rage', ['rage']);
     expect(ui.getFilteredPosts()).toHaveLength(500);
     expect(ui.getFilteredPosts()[0].post.postUrl).toBe('https://x.com/synthetic/status/3');
     expect(ui.getFilteredPosts().at(-1)?.reasoning).toBe('Synthetic duplicate readmission');
@@ -1204,7 +1204,7 @@ describe('live content filter actions', () => {
     expect(hiddenCount()).toBe('499 hidden');
 
     // Completion must not attach the previous operation/error to readmission.
-    ui.storeFilteredPost(article, content, 'Synthetic readmitted history', '', 'rage', ['rage']);
+    ui.storeFilteredPost(article, content, 'Synthetic readmitted history', 'rage', ['rage']);
     await fillSnapshots(502, 502, content);
     expect(currentRestoreButton(content).getAttribute('aria-disabled')).toBe('false');
     expect(currentRestoreButton(content).textContent).toBe('Restore');
@@ -1216,7 +1216,7 @@ describe('live content filter actions', () => {
     restoreResponse = deferred();
     button.click();
     await flush();
-    ui.storeFilteredPost(article, content, 'Synthetic automatic refresh', '', 'rage', ['rage']);
+    ui.storeFilteredPost(article, content, 'Synthetic automatic refresh', 'rage', ['rage']);
     await fillSnapshots(501, 501, content);
     expect(currentRestoreButton(content).getAttribute('aria-disabled')).toBe('true');
     currentRestoreButton(content).dispatchEvent(new MouseEvent('click', { bubbles: true }));
@@ -1278,7 +1278,7 @@ describe('live content filter actions', () => {
     expect([...document.querySelectorAll('.bouncer-post .bouncer-error')].every(error => !error.textContent)).toBe(true);
     expect(adapter.getPostContainer(article).style.display).toBe(outcome === 'success' ? '' : 'none');
 
-    ui.storeFilteredPost(article, content, 'Synthetic readmitted evicted history', '', 'rage', ['rage']);
+    ui.storeFilteredPost(article, content, 'Synthetic readmitted evicted history', 'rage', ['rage']);
     await flush();
     expect(currentRestoreButton(content).getAttribute('aria-disabled')).toBe('false');
     expect(currentRestoreButton(content).textContent).toBe('Restore');
@@ -1632,7 +1632,7 @@ describe('live content filter actions', () => {
     const article = realXPost('1');
     await start();
     const display = adapter.extractPostContent(article);
-    ui.storeFilteredPost(article, display, 'Synthetic current display snapshot', '', 'rage', ['rage']);
+    ui.storeFilteredPost(article, display, 'Synthetic current display snapshot', 'rage', ['rage']);
     expect(ui.getFilteredPosts()[0].evaluationText).toBe('A formatted excerpt…');
 
     await ui.bouncePost(article, display, 'rage');

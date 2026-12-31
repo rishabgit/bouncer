@@ -64,6 +64,12 @@ import { formatPostForEvaluation } from '../shared/utils';
   // ==================== Core State ====================
 
   const processedPosts = new WeakSet<HTMLElement>();
+  // Posts whose last check ended in an error. They stay visible until the next try.
+  const failedPosts = new WeakSet<HTMLElement>();
+  // X reuses row elements, so each count belongs to one post.
+  const failures = new WeakMap<HTMLElement, { identity: string; count: number }>();
+  // Some posts can never be scored, so stop until the reader comes back or asks.
+  const MAX_POST_FAILURES = 3;
   const postReasonings: PostState['postReasonings'] = new WeakMap();
   const errorPostUrls = new Set<string>();
   const lastProcessedContent = new WeakMap<HTMLElement, string>();
@@ -108,6 +114,7 @@ import { formatPostForEvaluation } from '../shared/utils';
     extractPostContent: (article: HTMLElement) => extractPostContent(article),
     reEvaluateAllPosts: () => reEvaluateAllPosts(),
     processExistingPosts: () => processExistingPosts(),
+    retryAllFailedPosts,
     evaluatePost: (article: HTMLElement) => evaluatePost(article),
     reEvaluateSinglePost: (article: HTMLElement) => reEvaluateSinglePost(article),
     // Shared state (refs)
@@ -213,6 +220,7 @@ import { formatPostForEvaluation } from '../shared/utils';
 
   // Evaluate a post using the background script
   async function evaluatePost(article: HTMLElement, requirePageScope = false) {
+    failedPosts.delete(article);
     if (!enabled || replyFilteringIsDisabled(article) || currentPostDecision(adapter, article)?.userOverride) return;
     const identity = postIdentity(adapter, article);
     const generation = filterGeneration;
@@ -326,6 +334,7 @@ import { formatPostForEvaluation } from '../shared/utils';
 
       if ('error' in response) {
         // Per-post failure: retain the error and keep this post visible.
+        markPostFailed(article, identity);
         postReasonings.set(article, { shouldHide: false, isModelError: true, reasoning: response.reasoning });
         if (content.postUrl) errorPostUrls.add(content.postUrl);
         article.dataset.errorType = response.error;
@@ -337,10 +346,13 @@ import { formatPostForEvaluation } from '../shared/utils';
         return;
       }
 
+      failures.delete(article);
+      // A new score proves the model works, so earlier failures are worth another try.
+      if (response.scores && !response.cached) retryFailedPosts();
+
       postReasonings.set(article, {
         shouldHide: response.shouldHide,
         reasoning: response.reasoning || 'No reasoning available',
-        rawResponse: response.rawResponse || null,
         category: response.category ?? null,
         matches: response.matches,
         userOverride: response.userOverride,
@@ -371,7 +383,7 @@ import { formatPostForEvaluation } from '../shared/utils';
         };
 
         // Store in filtered posts list
-        storeFilteredPost(article, mergedContent, response.reasoning, response.rawResponse || '', response.category || null, response.matches, response.userOverride, formatPostForEvaluation(content), response);
+        storeFilteredPost(article, mergedContent, response.reasoning, response.category || null, response.matches, response.userOverride, formatPostForEvaluation(content), response);
 
         const hideIfCurrent = () => {
           const decision = currentPostDecision(adapter, article);
@@ -386,12 +398,11 @@ import { formatPostForEvaluation } from '../shared/utils';
         const bar = article.querySelector('.post-verification-bar');
         const wasVerified = bar && bar.classList.contains('verified');
 
-        // Skip the fade-out animation for posts above the viewport —
-        // they'll be hidden later by the observer when they scroll into view
-        const container = adapter.getPostContainer(article);
-        const isAboveViewport = container && container.getBoundingClientRect().bottom <= 0;
+        // Nobody sees a fade outside the viewport. Posts above it are
+        // hidden later by the observer when they scroll into view.
+        const { top, bottom } = adapter.getPostContainer(article).getBoundingClientRect();
 
-        if (isAboveViewport) {
+        if (bottom <= 0 || top >= window.innerHeight) {
           hideIfCurrent();
         } else if (wasVerified) {
           article.style.transition = 'opacity 0.3s ease';
@@ -418,6 +429,7 @@ import { formatPostForEvaluation } from '../shared/utils';
       if (!isPostIdentityCurrent(adapter, article, identity) || generation !== filterGeneration
           || !enabled || currentPostDecision(adapter, article)?.userOverride) return;
       releaseRemount(article);
+      markPostFailed(article, identity);
       postReasonings.set(article, {
         shouldHide: false,
         reasoning: `Error evaluating: ${(err instanceof Error) ? err.message : 'Unknown error'}`
@@ -470,9 +482,32 @@ import { formatPostForEvaluation } from '../shared/utils';
     }
   }
 
+  function markPostFailed(article: HTMLElement, identity: string) {
+    failedPosts.add(article);
+    const previous = failures.get(article);
+    failures.set(article, { identity, count: previous?.identity === identity ? previous.count + 1 : 1 });
+  }
+
+  function retryFailedPosts() {
+    for (const article of findPosts()) {
+      if (!failedPosts.has(article) || (failures.get(article)?.count ?? 0) >= MAX_POST_FAILURES) continue;
+      const url = adapter.getPostUrl(article);
+      if (url) errorPostUrls.delete(url);
+      article.classList.remove('ff-error');
+      delete article.dataset.errorType;
+      processedPosts.delete(article);
+      processPost(article);
+    }
+  }
+
+  function retryAllFailedPosts() {
+    findPosts().forEach(article => failures.delete(article));
+    retryFailedPosts();
+  }
+
   function processExistingPosts(forceForYou = false) {
-    const posts = findPosts();
-    posts.forEach(article => processPost(article, forceForYou));
+    retryFailedPosts();
+    findPosts().forEach(article => processPost(article, forceForYou));
   }
 
   function reEvaluateAllPosts(reuseScored = false) {
@@ -720,6 +755,11 @@ import { formatPostForEvaluation } from '../shared/utils';
       observePosts();
       processExistingPosts();
     }
+
+    // Chrome can stop the worker, and drop its requests, while this tab is hidden.
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) retryAllFailedPosts();
+    });
 
     startPanel(data.panelOpen === true);
     initPanelState();

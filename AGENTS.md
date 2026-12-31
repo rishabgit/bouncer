@@ -151,7 +151,9 @@ and offers a retry. Automatic results yield to explicit decisions, and cache
 readers await persistence or rollback.
 
 Use exact `matches[]` for both display and rule edits. Every ordered phrase change
-invalidates the evaluation cache. On the current page, surviving exact matches
+drops the automatic verdicts in the evaluation cache. A saved Restore stays, and a
+saved Bounce stays while one of its matches is still a filter. Automatic and manual
+entries are limited to 500 each, oldest first. On the current page, surviving exact matches
 retain an automatic hide; removed or unknown matches restore and re-evaluate it.
 Live manual decisions remain separate. Do not introduce another durable override
 store.
@@ -162,9 +164,14 @@ identity/decision metadata. Automatic cache writes share a bounded three-second
 window; explicit decisions and cache clears write immediately in order. Worker
 termination may discard recent automatic hits, which can be recomputed.
 
-The serial queue rejects stale results after pause, navigation or explicit
-decisions. The extraction bridge waits for script loading with a two-second
-startup limit, then uses a 200 ms response limit.
+The serial queue serves the X tab each window is showing, the focused window's
+first. X tabs behind another tab wait. It rejects stale results after pause,
+navigation or explicit decisions. A post that fails stays visible. The page tries
+it again when Llama.app comes back, when a new post is scored, when the tab is
+shown again and after **Check again**. It stops after three failures until one of
+the last two, because a failing post must never keep the model busy. The
+extraction bridge waits for script loading with a two-second startup limit, then
+uses a 200 ms response limit.
 
 ### Browser verification
 

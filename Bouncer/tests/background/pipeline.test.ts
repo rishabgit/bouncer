@@ -33,7 +33,7 @@ import {
   enqueuePost,
   isKeyPending,
   clearTabQueue,
-  setActiveTab,
+  setActiveTabs,
   scheduleBatch,
   prioritizeByViewportDistance,
   initPipeline,
@@ -58,7 +58,7 @@ function inferenceResult(overrides: Partial<InferenceResult> = {}): InferenceRes
   return {
     scores: overrides.scores ?? [{ label: 'Sports', score: 0.1 }],
     textSent: overrides.textSent ?? 'A full post about sports',
-    rawResponse: overrides.rawResponse ?? 'no', inferenceTime: 0,
+    inferenceTime: 0,
     engine: 'llama.app',
     modelId: DECISION_MODEL_ID,
     classifierFingerprint: 'synthetic-decision-fingerprint',
@@ -175,18 +175,18 @@ describe('clearTabQueue', () => {
   });
 });
 
-describe('setActiveTab', () => {
+describe('setActiveTabs', () => {
   beforeEach(() => {
     clearTabQueue(1);
-    setActiveTab(null);
+    setActiveTabs([]);
     vi.clearAllMocks();
   });
 
   it('keeps the engine epoch and pending requests unchanged through focus changes', () => {
     const epoch = localEngine.operationEpoch;
-    setActiveTab(1);
-    setActiveTab(2);
-    setActiveTab(null);
+    setActiveTabs([1]);
+    setActiveTabs([2]);
+    setActiveTabs([]);
     expect(localEngine.operationEpoch).toBe(epoch);
     expect(localEngine.invalidate).not.toHaveBeenCalled();
     expect(localEngine.clearQueue).not.toHaveBeenCalled();
@@ -253,7 +253,7 @@ describe('serial processing and tab ownership', () => {
   beforeEach(() => {
     clearTabQueue(TAB_ID);
     clearTabQueue(TAB_ID + 1);
-    setActiveTab(null);
+    setActiveTabs([]);
     vi.clearAllMocks();
 
     // Mock storage to return local model settings with descriptions
@@ -274,7 +274,7 @@ describe('serial processing and tab ownership', () => {
     const resolve = vi.fn();
     enqueuePost(TAB_ID, makePendingItem({ post: 'test post', cacheKey: 'test post', resolve, tabId: TAB_ID }));
 
-    setActiveTab(TAB_ID);
+    setActiveTabs([TAB_ID]);
     scheduleBatch();
     await flush();
 
@@ -283,11 +283,11 @@ describe('serial processing and tab ownership', () => {
     expect(isKeyPending(TAB_ID, 'test post')).toBe(false);
   });
 
-  it('does not re-queue into a replacement queue (page reload)', async () => {
+  it("drops the old page's post and scores the new page's after a reload", async () => {
     const newResolve = vi.fn();
 
     // Simulate: callLocalInference is called, page reloads (clear + new enqueue), then inference rejects
-    mockCallLocalInference.mockImplementation(async () => {
+    mockCallLocalInference.mockResolvedValue(inferenceResult()).mockImplementationOnce(async () => {
       clearTabQueue(TAB_ID);
       // New page enqueues a fresh item into a NEW queue for the same tab
       enqueuePost(TAB_ID, makePendingItem({ post: 'new page post', cacheKey: 'new_key', resolve: newResolve, tabId: TAB_ID }));
@@ -297,15 +297,15 @@ describe('serial processing and tab ownership', () => {
     const oldResolve = vi.fn();
     enqueuePost(TAB_ID, makePendingItem({ post: 'old post', cacheKey: 'old_key', resolve: oldResolve, tabId: TAB_ID }));
 
-    setActiveTab(TAB_ID);
+    setActiveTabs([TAB_ID]);
     scheduleBatch();
     await flush();
 
     // Old item should be resolved with null (NOT re-queued into the new queue)
     expect(oldResolve).toHaveBeenCalledWith(null);
-    // New item should be untouched in the new queue
-    expect(newResolve).not.toHaveBeenCalled();
-    expect(isKeyPending(TAB_ID, 'new_key')).toBe(true);
+    // Nothing else has to happen for the new page's post to run
+    expect(newResolve).toHaveBeenCalledWith(expect.objectContaining({ shouldHide: false }));
+    expect(isKeyPending(TAB_ID, 'new_key')).toBe(false);
   });
 
   it('resolves duplicate callers when their original is in flight and the tab closes', async () => {
@@ -327,7 +327,7 @@ describe('serial processing and tab ownership', () => {
       resolve: duplicateResolve,
       tabId: TAB_ID,
     }))).toBe(true);
-    setActiveTab(TAB_ID);
+    setActiveTabs([TAB_ID]);
     scheduleBatch();
     await vi.waitFor(() => expect(mockCallLocalInference).toHaveBeenCalledTimes(1));
 
@@ -350,14 +350,14 @@ describe('serial processing and tab ownership', () => {
     enqueuePost(TAB_ID, makePendingItem({
       post: 'old active tab', cacheKey: 'old-active-tab', resolve: oldResolve, tabId: TAB_ID,
     }));
-    setActiveTab(TAB_ID);
+    setActiveTabs([TAB_ID]);
     await vi.advanceTimersByTimeAsync(0);
     expect(mockCallLocalInference).toHaveBeenCalledTimes(1);
     const epoch = localEngine.operationEpoch;
     enqueuePost(OTHER_TAB_ID, makePendingItem({
       post: 'new active tab', cacheKey: 'new-active-tab', resolve: newResolve, tabId: OTHER_TAB_ID,
     }));
-    setActiveTab(OTHER_TAB_ID);
+    setActiveTabs([OTHER_TAB_ID]);
     scheduleBatch();
     expect(localEngine.operationEpoch).toBe(epoch);
     expect(mockCallLocalInference).toHaveBeenCalledTimes(1);
@@ -367,7 +367,7 @@ describe('serial processing and tab ownership', () => {
     expect(newResolve).toHaveBeenCalledWith(expect.objectContaining({ shouldHide: false, reasoning: 'No matching filters' }));
     expect(mockCallLocalInference).toHaveBeenCalledTimes(2);
     expect(isKeyPending(TAB_ID, 'old-active-tab')).toBe(false);
-    setActiveTab(null);
+    setActiveTabs([]);
     clearTabQueue(TAB_ID);
     clearTabQueue(OTHER_TAB_ID);
     vi.useRealTimers();
@@ -383,7 +383,6 @@ describe('serial processing and tab ownership', () => {
       return Promise.resolve({ positions: {} });
     });
     mockCallLocalInference.mockResolvedValue(inferenceResult({
-      rawResponse: 'no',
     }));
 
     const oldResolve = vi.fn();
@@ -393,7 +392,7 @@ describe('serial processing and tab ownership', () => {
       resolve: oldResolve,
       tabId: TAB_ID,
     }));
-    setActiveTab(TAB_ID);
+    setActiveTabs([TAB_ID]);
     scheduleBatch();
     await vi.waitFor(() => expect(releaseOldPositions).toBeTypeOf('function'));
 
@@ -404,7 +403,7 @@ describe('serial processing and tab ownership', () => {
       resolve: newResolve,
       tabId: OTHER_TAB_ID,
     }));
-    setActiveTab(OTHER_TAB_ID);
+    setActiveTabs([OTHER_TAB_ID]);
     releaseOldPositions({ positions: {} });
 
     await vi.waitFor(() => expect(newResolve).toHaveBeenCalledWith(
@@ -419,7 +418,7 @@ describe('serial processing and tab ownership', () => {
     expect(oldResolve).not.toHaveBeenCalled();
     expect(isKeyPending(TAB_ID, 'old-preparation')).toBe(true);
 
-    setActiveTab(null);
+    setActiveTabs([]);
     clearTabQueue(TAB_ID);
     clearTabQueue(OTHER_TAB_ID);
   });
@@ -433,7 +432,7 @@ describe('serial processing and tab ownership', () => {
           releaseOldStart = () => {
             try {
               options?.assertCurrent?.();
-              resolve(inferenceResult({ rawResponse: 'no' }));
+              resolve(inferenceResult());
             } catch (error) {
               reject(error);
             }
@@ -441,7 +440,7 @@ describe('serial processing and tab ownership', () => {
         });
       }
       options?.assertCurrent?.();
-      return Promise.resolve(inferenceResult({ rawResponse: 'no' }));
+      return Promise.resolve(inferenceResult());
     });
 
     const oldResolve = vi.fn();
@@ -451,7 +450,7 @@ describe('serial processing and tab ownership', () => {
       resolve: oldResolve,
       tabId: TAB_ID,
     }));
-    setActiveTab(TAB_ID);
+    setActiveTabs([TAB_ID]);
     scheduleBatch();
     await vi.waitFor(() => expect(releaseOldStart).toBeTypeOf('function'));
 
@@ -462,7 +461,7 @@ describe('serial processing and tab ownership', () => {
       resolve: newResolve,
       tabId: OTHER_TAB_ID,
     }));
-    setActiveTab(OTHER_TAB_ID);
+    setActiveTabs([OTHER_TAB_ID]);
     releaseOldStart();
 
     await vi.waitFor(() => expect(newResolve).toHaveBeenCalledWith(
@@ -471,7 +470,7 @@ describe('serial processing and tab ownership', () => {
     expect(oldResolve).toHaveBeenCalledWith(expect.objectContaining({ shouldHide: false, reasoning: 'No matching filters' }));
     expect(isKeyPending(TAB_ID, 'old-model-load')).toBe(false);
 
-    setActiveTab(null);
+    setActiveTabs([]);
     clearTabQueue(TAB_ID);
     clearTabQueue(OTHER_TAB_ID);
   });
@@ -487,9 +486,9 @@ describe('serial processing and tab ownership', () => {
     enqueuePost(TAB_ID, makePendingItem({
       post: 'post retired during stats write', cacheKey: 'stats-tab-change', resolve, tabId: TAB_ID,
     }));
-    setActiveTab(TAB_ID);
+    setActiveTabs([TAB_ID]);
     await vi.waitFor(() => expect(releaseStats).toBeTypeOf('function'));
-    setActiveTab(null);
+    setActiveTabs([]);
     releaseStats();
     await vi.waitFor(() => expect(resolve).toHaveBeenCalledWith(expect.objectContaining({ shouldHide: true })));
     expect(isKeyPending(TAB_ID, 'stats-tab-change')).toBe(false);
@@ -506,7 +505,6 @@ describe('serial processing and tab ownership', () => {
                 descriptions_twitter: ['Sports'],
       });
     mockCallLocalInference.mockResolvedValue(inferenceResult({
-      rawResponse: 'no',
     }));
     const resolve = vi.fn();
     enqueuePost(TAB_ID, makePendingItem({
@@ -516,7 +514,7 @@ describe('serial processing and tab ownership', () => {
       tabId: TAB_ID,
     }));
 
-    setActiveTab(TAB_ID);
+    setActiveTabs([TAB_ID]);
     scheduleBatch();
     await vi.waitFor(() => expect(storageError).toHaveBeenCalledWith(
       '[Pipeline] Batch preparation failed:',
@@ -551,7 +549,7 @@ describe('pause invalidation', () => {
   it('retires a batch awaiting settings before native inference starts', async () => {
     const tabId = 24;
     clearTabQueue(tabId);
-    setActiveTab(null);
+    setActiveTabs([]);
     vi.clearAllMocks();
     let releaseSettings!: (value: Record<string, unknown>) => void;
     (globalThis.chrome.storage.local.get as Mock).mockImplementationOnce(
@@ -559,7 +557,7 @@ describe('pause invalidation', () => {
     );
     const resolve = vi.fn();
     enqueuePost(tabId, makePendingItem({ post: 'post awaiting pause', cacheKey: 'pause-awaiting-settings', resolve, tabId }));
-    setActiveTab(tabId);
+    setActiveTabs([tabId]);
     await vi.waitFor(() => expect(releaseSettings).toBeTypeOf('function'));
     await handleSettingsChange({ enabled: { oldValue: true, newValue: false } });
     releaseSettings({ enabled: true, descriptions_twitter: ['Sports'] });
@@ -569,7 +567,7 @@ describe('pause invalidation', () => {
     expect(mockCallLocalInference).not.toHaveBeenCalled();
     expect(localEngine.invalidate).toHaveBeenCalledOnce();
     expect(isKeyPending(tabId, 'pause-awaiting-settings')).toBe(false);
-    setActiveTab(null);
+    setActiveTabs([]);
   });
 });
 
@@ -578,7 +576,7 @@ describe('per-post local runtime failures', () => {
 
   beforeEach(async () => {
     clearTabQueue(TAB_ID);
-    setActiveTab(null);
+    setActiveTabs([]);
     await clearErrorState();
     vi.clearAllMocks();
     initPipeline(new Set([TAB_ID]));
@@ -595,7 +593,7 @@ describe('per-post local runtime failures', () => {
         post: `post failing with ${runtimeError}`, cacheKey: `failed-${runtimeError}`,
         resolve: failed, tabId: TAB_ID,
       }));
-      setActiveTab(TAB_ID);
+      setActiveTabs([TAB_ID]);
       await vi.waitFor(() => expect(failed).toHaveBeenCalledWith({ error: 'local_model', reasoning: runtimeError }));
       expect(errorState).toEqual({ type: 'local_model', count: 1 });
       expect(evaluationCache.size).toBe(0);
@@ -614,7 +612,7 @@ describe('per-post local runtime failures', () => {
       expect(mockCallLocalInference).toHaveBeenCalledTimes(2);
       expect(errorState).toEqual({ type: null, count: 0 });
       expect(globalThis.chrome.storage.local.set).not.toHaveBeenCalledWith(expect.objectContaining({ enabled: false }));
-      setActiveTab(null);
+      setActiveTabs([]);
     },
   );
 });
@@ -624,7 +622,7 @@ describe('filter cache invalidation', () => {
 
   beforeEach(async () => {
     clearTabQueue(TAB_ID);
-    setActiveTab(null);
+    setActiveTabs([]);
     await clearEvaluationCache();
     vi.clearAllMocks();
     (globalThis.chrome.storage.local.get as Mock).mockResolvedValue({
@@ -643,7 +641,7 @@ describe('filter cache invalidation', () => {
           try {
             options?.assertCurrent?.();
             decodeStarted = true;
-            resolve(inferenceResult({ scores: [{ label: 'Sports', score: 0.9 }], rawResponse: 'yes' }));
+            resolve(inferenceResult({ scores: [{ label: 'Sports', score: 0.9 }] }));
           } catch (error) {
             reject(error);
           }
@@ -657,11 +655,11 @@ describe('filter cache invalidation', () => {
       resolve,
       tabId: TAB_ID,
     }));
-    setActiveTab(TAB_ID);
+    setActiveTabs([TAB_ID]);
     scheduleBatch();
     await vi.waitFor(() => expect(releaseInferenceStart).toBeTypeOf('function'));
 
-    await handleFilterChange();
+    await handleFilterChange(['Sports']);
 
     expect(localEngine.invalidate).toHaveBeenCalledTimes(1);
     releaseInferenceStart();
@@ -672,7 +670,7 @@ describe('filter cache invalidation', () => {
     }));
     expect(decodeStarted).toBe(false);
     expect(evaluationCache.size).toBe(0);
-    setActiveTab(null);
+    setActiveTabs([]);
   });
 
   it('serializes a clear after an older cache save and leaves persisted state empty', async () => {
@@ -702,7 +700,6 @@ describe('filter cache invalidation', () => {
   it('keeps an already published verdict when filters change during later stats storage', async () => {
     mockCallLocalInference.mockResolvedValue(inferenceResult({
       scores: [{ label: 'Sports', score: 0.9 }],
-      rawResponse: 'yes',
     }));
     let releaseStatsWrite!: () => void;
     (globalThis.chrome.storage.local.set as Mock).mockImplementation(
@@ -720,11 +717,11 @@ describe('filter cache invalidation', () => {
       resolve,
       tabId: TAB_ID,
     }));
-    setActiveTab(TAB_ID);
+    setActiveTabs([TAB_ID]);
     scheduleBatch();
     await vi.waitFor(() => expect(releaseStatsWrite).toBeTypeOf('function'));
 
-    await handleFilterChange();
+    await handleFilterChange(['Sports']);
     releaseStatsWrite();
 
     await vi.waitFor(() => expect(resolve).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
@@ -732,13 +729,12 @@ describe('filter cache invalidation', () => {
     })));
     expect(resolve).not.toHaveBeenCalledWith(expect.objectContaining({ retry: true }));
     expect(evaluationCache.size).toBe(0);
-    setActiveTab(null);
+    setActiveTabs([]);
   });
 
   it('publishes a successful verdict when only stats persistence fails', async () => {
     mockCallLocalInference.mockResolvedValue(inferenceResult({
       scores: [{ label: 'Sports', score: 0.9 }],
-      rawResponse: 'yes',
     }));
     const statsFailure = new Error('stats storage unavailable');
     (globalThis.chrome.storage.local.set as Mock).mockImplementation(
@@ -754,7 +750,7 @@ describe('filter cache invalidation', () => {
       resolve,
       tabId: TAB_ID,
     }));
-    setActiveTab(TAB_ID);
+    setActiveTabs([TAB_ID]);
     scheduleBatch();
 
     await vi.waitFor(() => expect(resolve).toHaveBeenCalledWith(expect.objectContaining({
@@ -768,7 +764,7 @@ describe('filter cache invalidation', () => {
       statsFailure,
     ));
     logError.mockRestore();
-    setActiveTab(null);
+    setActiveTabs([]);
   });
 });
 
@@ -798,7 +794,7 @@ describe('selected automatic cache identity', () => {
 
   it('dispatches a malformed classification as an error without negative cache or successful stats', async () => {
     clearTabQueue(77);
-    setActiveTab(null);
+    setActiveTabs([]);
     await clearErrorState();
     vi.clearAllMocks();
     (globalThis.chrome.storage.local.get as Mock).mockResolvedValue({ descriptions_twitter: ['Sports'] });
@@ -806,12 +802,12 @@ describe('selected automatic cache identity', () => {
     mockCallLocalInference.mockRejectedValueOnce(new Error('The classifier returned malformed output.'));
     const resolve = vi.fn();
     enqueuePost(77, makePendingItem({ post: 'malformed post', cacheKey: 'malformed post', resolve, tabId: 77 }));
-    setActiveTab(77);
+    setActiveTabs([77]);
     await vi.waitFor(() => expect(resolve).toHaveBeenCalledWith(expect.objectContaining({ error: 'local_model' })));
     expect(evaluationCache.size).toBe(0);
     expect(globalThis.chrome.storage.local.set).not.toHaveBeenCalledWith(expect.objectContaining({ stats: expect.anything() }));
     expect(globalThis.chrome.tabs.sendMessage).toHaveBeenCalledWith(77, expect.objectContaining({ type: 'evaluationStarted', detectorNames: ['filter'] }));
     expect(globalThis.chrome.tabs.sendMessage).toHaveBeenCalledWith(77, expect.objectContaining({ type: 'detectorResponse', error: expect.any(String) }));
-    setActiveTab(null);
+    setActiveTabs([]);
   });
 });

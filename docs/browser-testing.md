@@ -33,12 +33,14 @@ Do not change an installed everyday profile for this check.
 4. Make Llama.app unavailable during a synthetic test. The affected post must
    remain visible, and automatic filtering must remain enabled. The closed line
    must say what is wrong, and the open box which setup step fixes it. Reopen
-   the app, use **Check again** and verify a later eligible post can classify.
+   the app, use **Check again**. Posts that failed on screen must be scored
+   without a reload, and a later eligible post must classify.
 5. Exercise Bounce with a saved filter, a new one and a typed duplicate.
    Confirm the button shows only on the post pointed at or focused, and each hides the selected post without inference. Restore must show
    the post only after its saved override succeeds; a failed save must retain
    the hidden post and offer a retry.
 6. Check filter edits, cache hits, pause/resume, navigation and worker recreation.
+   Click into another window beside X and confirm new posts are still filtered.
    Explicit decisions must win over late automatic answers, and stale work must
    not alter the new page. Compatible cache hits must avoid native readiness
    and classification calls.

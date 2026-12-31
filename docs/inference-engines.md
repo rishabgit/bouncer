@@ -32,6 +32,8 @@ quoted text is not reused for the new input. Details and Copy details retain
 the exact state sent to the model, after input-budget truncation.
 
 Manual decisions and compatible cache entries are read before native readiness.
+Filter changes drop saved automatic verdicts. A saved Restore stays, and a saved
+Bounce stays while one of its matches is still a filter.
 Changing a filter's strictness rejudges available automatic scores, including
 live posts, while explicit Bounce, missed-filter and Restore decisions retain
 precedence.
@@ -49,8 +51,10 @@ are rejected locally. These input limits are part of the classifier fingerprint.
 A transport failure, timeout, missing model, malformed answer or
 `response.truncated: true` leaves the affected post visible. A successful answer
 must include exactly one finite probability in [0, 1] for every requested
-filter. Later posts continue through the queue. Explicit pause stops automatic
-filtering, and navigation, pause or a manual decision invalidates stale
+filter. Later posts continue through the queue. The page tries a failed post again
+when Llama.app comes back, when a new post is scored, when the tab is shown again
+and after **Check again**. It stops after three failures until one of the last
+two. Explicit pause stops automatic filtering, and navigation, pause or a manual decision invalidates stale
 automatic results.
 
 Bounce adds a required phrase and persists the selected post’s hide in one

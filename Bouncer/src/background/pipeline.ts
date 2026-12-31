@@ -13,7 +13,7 @@ import type {
 
 // ==================== Constants ====================
 
-const CACHE_SIZE = 500; // Increased for persistent storage
+const CACHE_SIZE = 500; // For automatic verdicts, and again for manual decisions
 const AUTOMATIC_CACHE_WRITE_DELAY_MS = 3000;
 const MAX_CONCURRENT_BATCHES = 1; // One active batch preserves fresh viewport order
 
@@ -168,7 +168,12 @@ async function retiredEvaluationResponse(fence: PostEvaluationFence | null): Pro
     retryAfterMs: 250,
   };
 }
-let activeTabId: number | null = null;
+// Tabs whose posts may run now, first choice first.
+let activeTabIds: readonly number[] = [];
+
+function nextTabId(): number | undefined {
+  return activeTabIds.find(tabId => tabQueues.get(tabId)?.length);
+}
 
 function assertPipelineGeneration(expected: number): void {
   if (pipelineGeneration !== expected) {
@@ -200,12 +205,9 @@ export function requiresLocalInference(
 // ==================== Per-tab queue management ====================
 
 // Update queue priority. The current finite post operation finishes normally.
-export function setActiveTab(tabId: number | null): void {
-  if (tabId === activeTabId) return;
-  activeTabId = tabId;
-  if (tabId !== null && tabQueues.has(tabId) && tabQueues.get(tabId)!.length > 0) {
-    scheduleBatch();
-  }
+export function setActiveTabs(tabIds: readonly number[]): void {
+  activeTabIds = tabIds;
+  scheduleBatch();
 }
 
 // Enqueue a post for a specific tab. Returns true if the cacheKey was already queued (duplicate).
@@ -413,7 +415,12 @@ export async function loadCache(): Promise<void> {
   try {
     const data = await getStorage(['evaluationCache']);
     if (data.evaluationCache && typeof data.evaluationCache === 'object') {
-      evaluationCache = new Map(Object.entries(data.evaluationCache));
+      // Storage does not keep insertion order, which eviction relies on. Verdicts
+      // from another model or prompt can never be used again, so leave them out.
+      const fingerprint = localEngine.getClassifierFingerprint();
+      evaluationCache = new Map(Object.entries(data.evaluationCache)
+        .filter(([, entry]) => entry.userOverride === true || entry.classifierFingerprint === fingerprint)
+        .sort(([, a], [, b]) => (a.timestamp ?? 0) - (b.timestamp ?? 0)));
     }
     cacheLoaded = true;
   } catch (err) {
@@ -458,14 +465,21 @@ export async function saveCache(throwOnError = false): Promise<void> {
   }
 }
 
-export async function clearEvaluationCache(): Promise<void> {
+export async function clearEvaluationCache(keep: (entry: EvaluationResult) => boolean = () => false): Promise<void> {
   cancelAutomaticCacheSave();
-  evaluationCache.clear();
+  for (const [key, entry] of evaluationCache) if (!keep(entry)) evaluationCache.delete(key);
+  const cacheObj = Object.fromEntries(evaluationCache);
   const write = cacheWriteChain
     .catch(() => undefined)
-    .then(() => setStorage({ evaluationCache: {} }));
+    .then(() => setStorage({ evaluationCache: cacheObj }));
   cacheWriteChain = write.catch(() => undefined);
   await write;
+}
+
+/** Evict oldest first. Automatic verdicts never push out a manual decision. */
+function limitCache(manual: boolean): void {
+  const keys = [...evaluationCache].filter(([, entry]) => (entry.userOverride === true) === manual).map(([key]) => key);
+  for (const key of keys.slice(0, Math.max(0, keys.length - CACHE_SIZE))) evaluationCache.delete(key);
 }
 
 /** Durable explicit user decision. A late automatic evaluation cannot replace it. */
@@ -487,9 +501,12 @@ export async function overridePost(
       category: matches.length > 0 ? matches.join(', ') : null,
     }),
   };
+  // Reinsert, so a new decision on an old post counts as the newest.
+  evaluationCache.delete(cacheKey);
   evaluationCache.set(cacheKey, override);
   try {
     await saveCache(true);
+    limitCache(true);
   } catch (error) {
     if (evaluationCache.get(cacheKey) === override) {
       if (previous) evaluationCache.set(cacheKey, previous);
@@ -590,14 +607,13 @@ export async function prioritizeByViewportDistance(queue: PendingEvaluation[]): 
 
 // Process a batch of posts
 async function processBatch(): Promise<void> {
-  if (activeTabId === null) return;
-
   // The current batch owns the serial slot and wakes the next eligible post
   // after its finite operation settles.
   if (inFlightBatches >= MAX_CONCURRENT_BATCHES) return;
 
   // Capture tab ID before any async work
-  const batchTabId = activeTabId;
+  const batchTabId = nextTabId();
+  if (batchTabId === undefined) return;
   const pendingEvaluations = tabQueues.get(batchTabId);
   const pendingKeys = tabPendingKeys.get(batchTabId);
 
@@ -605,7 +621,6 @@ async function processBatch(): Promise<void> {
 
   inFlightBatches++;
   const batchGeneration = pipelineGeneration;
-  let suppressWakeOnExit = false;
   let postFence: PostEvaluationFence | null = null;
 
   try {
@@ -621,10 +636,10 @@ async function processBatch(): Promise<void> {
     if (batchGeneration !== pipelineGeneration) return;
   }
 
-  // setActiveTab() can run while settings or viewport ordering is awaiting.
+  // setActiveTabs() can run while settings or viewport ordering is awaiting.
   // Keep this tab's item queued instead of starting battery-expensive inference
-  // for a tab that is no longer active; the finalizer wakes the new active tab.
-  if (activeTabId !== batchTabId) {
+  // for a tab that is no longer first; the finalizer wakes the one that is.
+  if (nextTabId() !== batchTabId) {
     return;
   }
 
@@ -703,7 +718,6 @@ async function processBatch(): Promise<void> {
       category: null,
       matches: [],
       ...(result && { scores: result.scores, textSent: result.textSent }),
-      rawResponse: result?.rawResponse || null,
       ...(result?.modelId !== undefined && { model: result.modelId }),
       ...(result?.engine !== undefined && { engine: result.engine }),
       ...(result?.classifierFingerprint !== undefined && { classifierFingerprint: result.classifierFingerprint }),
@@ -712,7 +726,7 @@ async function processBatch(): Promise<void> {
     };
 
     // A successful post clears the connection indicator. Earlier failed posts
-    // stay visible; they do not block or automatically retry later work.
+    // stay visible and do not block later work; the page may send them again.
     if (errorState.type) await clearErrorState();
 
     if (!isEvaluationCurrent() || localEngine.operationEpoch !== inferenceEpoch) {
@@ -728,10 +742,7 @@ async function processBatch(): Promise<void> {
     evalResult = rejudgeEvaluation(evalResult, strictFilters);
     replayDetectorStates(batchTabId, item.evaluationId, evalResult);
     evaluationCache.set(cacheKey, evalResult);
-    if (evaluationCache.size > CACHE_SIZE) {
-      const firstKey = evaluationCache.keys().next().value;
-      if (firstKey !== undefined) evaluationCache.delete(firstKey);
-    }
+    limitCache(false);
     scheduleAutomaticCacheSave();
     resolveWithDuplicates(batchTabId, item, evalResult);
 
@@ -752,7 +763,6 @@ async function processBatch(): Promise<void> {
   } catch (error) {
     const errorMessage = (error as Error).message;
     if (tabQueues.get(batchTabId) !== pendingEvaluations && batchGeneration === pipelineGeneration) {
-      suppressWakeOnExit = true;
       resolveWithDuplicates(batchTabId, item, null);
       return;
     }
@@ -806,27 +816,13 @@ async function processBatch(): Promise<void> {
     // A concurrent local attempt may have returned while this older batch was
     // still settling. The final owner of the serial slot is responsible for
     // waking whatever is now queued, regardless of its own exit path.
-    const activeQueue = activeTabId !== null ? tabQueues.get(activeTabId) : null;
-    if ((!suppressWakeOnExit || activeTabId !== batchTabId)
-        && inFlightBatches === 0
-        && activeQueue
-        && activeQueue.length > 0) {
-      scheduleBatch();
-    }
+    if (inFlightBatches === 0) scheduleBatch();
   }
 }
 
 // Schedule processing for the next pending post
 export function scheduleBatch(): void {
-  if (activeTabId === null) {
-    return;
-  }
-
-  const activeQueue = tabQueues.get(activeTabId);
-  if (!activeQueue || activeQueue.length === 0) {
-    return;
-  }
-
+  if (nextTabId() === undefined) return;
   processBatch().catch(err => console.error('[Pipeline] processBatch failed:', err));
 }
 
@@ -875,17 +871,19 @@ export function handleSettingsChange(_changes: Record<string, chrome.storage.Sto
   }
 }
 
-// Called when the filter phrase list changed. Clears the cache and flushes in-flight
-// batches so they re-run against the updated phrase set.
-export async function handleFilterChange(): Promise<void> {
+// Called when the filter phrase list changed. Clears automatic verdicts and flushes
+// in-flight batches so they re-run against the updated phrase set. A Restore stays.
+// A Bounce stays for as long as the filter it was filed under.
+export async function handleFilterChange(phrases: readonly string[]): Promise<void> {
   flushPipelineQueues('Filter phrases changed, re-evaluating...');
-  await clearEvaluationCache();
+  await clearEvaluationCache(entry => entry.userOverride === true
+    && (!entry.shouldHide || !!entry.matches?.some(match => phrases.includes(match))));
 }
 
 // Handle page load: clear pending evaluations for a specific tab
 export function handlePageLoad(tabId: number): void {
   clearTabQueue(tabId);
-  if (tabId === activeTabId) {
+  if (activeTabIds.includes(tabId)) {
     localEngine.clearQueue();
   }
 }

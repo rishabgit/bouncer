@@ -40,7 +40,6 @@ export interface EvaluationResult extends ClassificationDetails {
   category?: string | null;
   /** Exact matched phrases for automatic or phrase-based manual decisions. */
   matches?: string[];
-  rawResponse?: string | null;
   /** Set by the background when the result came from the evaluation cache. */
   cached?: boolean;
   /** Fixed local provider that produced this verdict. */
@@ -110,7 +109,6 @@ export interface FilteredPost {
   /** The evaluation text string sent to the AI (for cache key / feedback). */
   evaluationText: string;
   reasoning: string;
-  rawResponse: string;
   category: string | null;
   matches?: string[];
   userOverride?: boolean;
@@ -245,13 +243,15 @@ export interface PostOperations {
   extractPostContent: (article: HTMLElement) => PostContent;
   reEvaluateAllPosts: () => void;
   processExistingPosts: () => void;
+  /** Try every failed post again, including those that used up their automatic tries. */
+  retryAllFailedPosts: () => void;
   evaluatePost: (article: HTMLElement) => Promise<void>;
   reEvaluateSinglePost: (article: HTMLElement) => Promise<void>;
 }
 
 export interface PostState {
   processedPosts: WeakSet<HTMLElement>;
-  postReasonings: WeakMap<HTMLElement, ClassificationDetails & { shouldHide: boolean; reasoning: string; rawResponse?: string | null; isModelError?: boolean; category?: string | null; matches?: string[]; userOverride?: boolean }>;
+  postReasonings: WeakMap<HTMLElement, ClassificationDetails & { shouldHide: boolean; reasoning: string; isModelError?: boolean; category?: string | null; matches?: string[]; userOverride?: boolean }>;
   pendingPosts: Set<HTMLElement>;
 }
 

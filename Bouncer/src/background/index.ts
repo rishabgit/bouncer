@@ -6,7 +6,7 @@ import type { BackgroundToContentMessage, ContentToBackgroundMessage } from '../
 import { localEngine } from './local-model';
 import {
   initPipeline, loadCache, overridePost, clearPost, readCachedEvaluation,
-  setActiveTab, enqueuePost, isKeyPending, clearTabQueue,
+  setActiveTabs, enqueuePost, isKeyPending, clearTabQueue,
   scheduleBatch, getSettings,
   errorState,
   clearEvaluationCache,
@@ -61,34 +61,37 @@ function captureDocument(sender: chrome.runtime.MessageSender, pageLoad: boolean
   };
 }
 
-// Active tab tracking for per-tab queue processing
-let activeTabId: number | null = null;
-let focusRevision = 0;
+// X tabs that some window is showing, the focused window's first. Posts in an
+// unfocused window are filtered too, because it can sit in view beside another.
+let activeTabIds: number[] = [];
+let activeTabsRevision = 0;
 
-function updateActiveTab(tabId: number | undefined | null): void {
-  const isBouncerTab = tabId && activeContentTabs.has(tabId);
-  const newActiveId = isBouncerTab ? tabId : null;
-  if (newActiveId !== activeTabId) {
-    activeTabId = newActiveId;
-    setActiveTab(newActiveId);
-  }
+function updateActiveTabs(tabIds: number[]): void {
+  activeTabIds = tabIds;
+  setActiveTabs(tabIds);
+}
+
+async function refreshActiveTabs(): Promise<void> {
+  const revision = ++activeTabsRevision;
+  try {
+    const [focused, shown] = await Promise.all([
+      chrome.tabs.query({ active: true, lastFocusedWindow: true }), chrome.tabs.query({ active: true }),
+    ]);
+    if (revision !== activeTabsRevision) return;
+    const tabIds = [...focused, ...shown].flatMap(({ id }) => id !== undefined && activeContentTabs.has(id) ? [id] : []);
+    updateActiveTabs([...new Set(tabIds)]);
+  } catch { /* Tab detection is best effort; the next tab event or post repeats it. */ }
 }
 
 // Listen for tab activation (user switches tabs)
-chrome.tabs.onActivated.addListener(({ tabId }) => {
-  ++focusRevision;
-  withStartupBarrier(() => updateActiveTab(tabId));
+chrome.tabs.onActivated.addListener(() => {
+  withStartupBarrier(() => { void refreshActiveTabs(); });
 });
 
 // Listen for window focus changes (user switches windows)
 chrome.windows.onFocusChanged.addListener((windowId) => {
-  ++focusRevision;
   if (windowId === chrome.windows.WINDOW_ID_NONE) return; // keep current
-  withStartupBarrier(() => {
-    void chrome.tabs.query({ active: true, windowId }).then(([tab]) => {
-      if (tab) updateActiveTab(tab.id);
-    }).catch(() => { /* ignore */ });
-  });
+  withStartupBarrier(() => { void refreshActiveTabs(); });
 });
 
 function detachContentTab(tabId: number, retiredOwner: ContentDocument | undefined): void {
@@ -97,10 +100,7 @@ function detachContentTab(tabId: number, retiredOwner: ContentDocument | undefin
   if (contentDocuments.get(tabId) !== retiredOwner) return;
   activeContentTabs.delete(tabId);
   clearTabQueue(tabId);
-  if (activeTabId === tabId) {
-    activeTabId = null;
-    setActiveTab(null);
-  }
+  if (activeTabIds.includes(tabId)) updateActiveTabs(activeTabIds.filter(id => id !== tabId));
   // Closing an X tab retires only that document's queue and in-flight work.
 }
 
@@ -134,12 +134,7 @@ async function recoverCompletedDocument(
   const owner = { documentId: retiredOwner.documentId, generation: retiredOwner.generation + 1, current: true };
   contentDocuments.set(tabId, owner);
   registerContentTab(tabId);
-  const capturedFocusRevision = focusRevision;
-  const [focusedTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-  if (!owner.current || contentDocuments.get(tabId) !== owner
-      || documentLifecycleRevisions.get(tabId) !== lifecycleRevision
-      || focusRevision !== capturedFocusRevision) return;
-  if (focusedTab?.id === tabId) updateActiveTab(tabId);
+  await refreshActiveTabs();
 }
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
@@ -173,7 +168,7 @@ async function synchronizeFilters(): Promise<void> {
   const descriptions = await getDescriptions('descriptions_twitter');
   if (descriptions.length === appliedDescriptions.length
       && descriptions.every((phrase, index) => phrase === appliedDescriptions[index])) return;
-  await handleFilterChange();
+  await handleFilterChange(descriptions);
   appliedDescriptions = descriptions;
 }
 
@@ -185,12 +180,12 @@ async function initializeBackground(): Promise<void> {
     appliedDescriptions = await getDescriptions('descriptions_twitter');
     // A real phrase event during startup may already be reflected in the
     // initial read while the loaded cache still belongs to the old phrases.
-    if (startupFiltersChanged) await handleFilterChange();
+    if (startupFiltersChanged) await handleFilterChange(appliedDescriptions);
     filtersInitialized = true;
     initPipeline(activeContentTabs);
 
     // Proactively detect active Bouncer tabs after service worker restart.
-    // Without this, activeTabId stays null until a content script sends a message,
+    // Without this, no tab is active until a content script sends a message,
     // leaving the per-tab queue idle even if posts are already queued.
     try {
       const tabs = await chrome.tabs.query({ url: ['*://x.com/*'] });
@@ -202,12 +197,7 @@ async function initializeBackground(): Promise<void> {
           // Content script not loaded or not responding — skip
         }
       }
-      if (activeContentTabs.size > 0) {
-        const [focusedTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-        if (focusedTab && activeContentTabs.has(focusedTab.id!)) {
-          updateActiveTab(focusedTab.id);
-        }
-      }
+      if (activeContentTabs.size > 0) await refreshActiveTabs();
     } catch {
       // Tab detection can fail non-fatally (e.g. no Twitter tabs open)
     }
@@ -302,14 +292,8 @@ async function handleMessage(
         enqueuePost(tabId!, item);
       });
 
-      // On first evaluatePost when activeTabId is unknown, detect if this tab is active
-      if (activeTabId === null) {
-        chrome.tabs.query({ active: true, lastFocusedWindow: true }).then((tabs) => {
-          const tab = tabs[0];
-          assertCurrent();
-          if (tab && tab.id === tabId) updateActiveTab(tabId);
-        }).catch(() => { /* active-tab confirmation is best effort */ });
-      }
+      // Confirm whether a tab not yet known to be active is on show.
+      if (!activeTabIds.includes(tabId!)) void refreshActiveTabs();
 
       scheduleBatch();
       return resultPromise;
@@ -414,7 +398,6 @@ async function handleMessage(
           textSent: cached.textSent,
           model: cached.model,
           timestamp: cached.timestamp,
-          rawResponse: cached.rawResponse || null
         };
       }
       return {
@@ -529,9 +512,8 @@ chrome.runtime.onMessage.addListener((message: ContentToBackgroundMessage, sende
       if (message.type === 'pageLoad') {
         registerContentTab(tabId!);
         handlePageLoad(tabId!);
-        const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+        await refreshActiveTabs();
         assertDocumentCurrent();
-        if (tab?.id === tabId) updateActiveTab(tabId);
         return { success: true };
       }
       return handleMessage(message, sender, assertDocumentCurrent, inferenceRequest);

@@ -8,7 +8,7 @@ const state = vi.hoisted(() => ({
   handlePageLoad: vi.fn(),
   clearTabQueue: vi.fn(),
   enqueuePost: vi.fn(),
-  setActiveTab: vi.fn(),
+  setActiveTabs: vi.fn(),
   scheduleBatch: vi.fn(),
   captureInferenceRequest: vi.fn(),
   overridePost: vi.fn(),
@@ -23,7 +23,7 @@ vi.mock('../../src/background/local-model.js', () => ({
 }));
 vi.mock('../../src/background/pipeline.js', () => ({
   initPipeline: vi.fn(), loadCache: state.loadCache, readCachedEvaluation: state.readCachedEvaluation,
-  setActiveTab: state.setActiveTab, enqueuePost: state.enqueuePost, isKeyPending: vi.fn(() => false),
+  setActiveTabs: state.setActiveTabs, enqueuePost: state.enqueuePost, isKeyPending: vi.fn(() => false),
   clearTabQueue: state.clearTabQueue, scheduleBatch: state.scheduleBatch,
   getSettings: vi.fn().mockResolvedValue({ enabled: true, descriptions: ['Sports'], filterReplies: true }),
   errorState: { type: null, count: 0 }, clearEvaluationCache: vi.fn().mockResolvedValue(undefined),
@@ -236,11 +236,13 @@ describe('native background lifecycle and sender boundary', () => {
       return evaluate(post);
     }
 
+    const focusLookups = () => vi.mocked(chrome.tabs.query).mock.calls.filter(([query]) => query.lastFocusedWindow).length;
+
     async function registerFocusedPage(): Promise<void> {
       await initialize();
       vi.mocked(chrome.tabs.query).mockResolvedValue([completeTab]);
       await expect(send({ type: 'pageLoad' })).resolves.toEqual({ success: true });
-      expect(state.setActiveTab).toHaveBeenLastCalledWith(1);
+      expect(state.setActiveTabs).toHaveBeenLastCalledWith([1]);
     }
 
     it('creates a fresh owner for surviving content and keeps captured evaluations and inference fences retired', async () => {
@@ -254,10 +256,10 @@ describe('native background lifecycle and sender boundary', () => {
       const retiredFence = state.captureInferenceRequest.mock.results[0].value as { assertCurrent: () => void };
       onUpdated(1, { status: 'loading' });
       expect(state.clearTabQueue).toHaveBeenCalledOnce();
-      expect(state.setActiveTab).toHaveBeenLastCalledWith(null);
+      expect(state.setActiveTabs).toHaveBeenLastCalledWith([]);
       await expect(send({ type: 'pageLoad' })).resolves.toMatchObject({ success: false, error: expect.stringContaining('document') });
       onUpdated(1, { status: 'complete' });
-      await vi.waitFor(() => expect(state.setActiveTab).toHaveBeenLastCalledWith(1));
+      await vi.waitFor(() => expect(state.setActiveTabs).toHaveBeenLastCalledWith([1]));
       expect(chrome.tabs.sendMessage).toHaveBeenCalledWith(1, { type: 'ping' }, { documentId: 'document-one' });
       expect(chrome.tabs.get).toHaveBeenCalledWith(1);
       expect(retiredFence.assertCurrent).toThrow('originating X document has changed');
@@ -283,7 +285,7 @@ describe('native background lifecycle and sender boundary', () => {
       onUpdated(1, { status: 'loading' });
       await expect(cancelled).resolves.toBeNull();
       onUpdated(1, { status: 'complete' });
-      await vi.waitFor(() => expect(state.setActiveTab).toHaveBeenLastCalledWith(1));
+      await vi.waitFor(() => expect(state.setActiveTabs).toHaveBeenLastCalledWith([1]));
       await expect(send({
         type: 'evaluatePost', evaluationId: 'fresh survivor operation', post: 'queued SPA survivor', postUrl: null, siteId: 'twitter',
       })).resolves.toMatchObject({ shouldHide: false, reasoning: 'new document queued' });
@@ -334,7 +336,7 @@ describe('native background lifecycle and sender boundary', () => {
       await vi.waitFor(() => {
         if (stage === 'ping') expect(chrome.tabs.sendMessage).toHaveBeenCalledOnce();
         else if (stage === 'tab status') expect(chrome.tabs.get).toHaveBeenCalledOnce();
-        else expect(chrome.tabs.query).toHaveBeenCalledTimes(3);
+        else expect(focusLookups()).toBe(2);
       });
       if (stage === 'focused tab') {
         await expect(evaluateCached('captured during focus detection')).resolves.toMatchObject({ cached: true });
@@ -350,14 +352,13 @@ describe('native background lifecycle and sender boundary', () => {
       focusGate.resolve([completeTab]);
       // Flush the completed recovery independently of any content request.
       await new Promise(resolve => setTimeout(resolve, 0));
-      expect(state.setActiveTab).toHaveBeenLastCalledWith(event === 'replacement' ? 1 : null);
+      expect(state.setActiveTabs).toHaveBeenLastCalledWith(event === 'replacement' ? [1] : []);
       expect(nativeFence.assertCurrent).toThrow('originating X document has changed');
       if (event !== 'removal') {
         await expect(evaluate('obsolete SPA evaluation')).resolves.toMatchObject({ retry: true, reasoning: expect.stringContaining('document') });
       }
       if (stage === 'ping') expect(chrome.tabs.get).not.toHaveBeenCalled();
-      const expectedQueries = (stage === 'focused tab' ? 3 : 2) + (event === 'replacement' ? 1 : 0);
-      expect(chrome.tabs.query).toHaveBeenCalledTimes(expectedQueries);
+      expect(focusLookups()).toBe((stage === 'focused tab' ? 2 : 1) + (event === 'replacement' ? 1 : 0));
       if (event === 'replacement') {
         await expect(evaluate('replacement SPA evaluation', replacement)).resolves.toMatchObject({ shouldHide: false });
         expect(state.clearTabQueue).toHaveBeenCalledOnce();
@@ -372,7 +373,7 @@ describe('native background lifecycle and sender boundary', () => {
       await new Promise(resolve => setTimeout(resolve, 0));
       expect(chrome.tabs.sendMessage).toHaveBeenCalledWith(1, { type: 'ping' }, { documentId: 'document-one' });
       expect(chrome.tabs.get).not.toHaveBeenCalled();
-      expect(state.setActiveTab).toHaveBeenLastCalledWith(null);
+      expect(state.setActiveTabs).toHaveBeenLastCalledWith([]);
       await expect(evaluate('unproved SPA evaluation')).resolves.toMatchObject({ retry: true });
     });
 
@@ -385,7 +386,7 @@ describe('native background lifecycle and sender boundary', () => {
       onUpdated(1, { status: 'complete' });
       await new Promise(resolve => setTimeout(resolve, 0));
       expect(chrome.tabs.sendMessage).toHaveBeenCalledWith(1, { type: 'ping' }, { documentId: 'document-one' });
-      expect(state.setActiveTab).toHaveBeenLastCalledWith(null);
+      expect(state.setActiveTabs).toHaveBeenLastCalledWith([]);
       await expect(evaluate('failed SPA evaluation')).resolves.toMatchObject({ retry: true });
     });
 
@@ -407,7 +408,7 @@ describe('native background lifecycle and sender boundary', () => {
       onUpdated(1, { status: 'loading' });
       onUpdated(1, { status: 'complete' });
       onUpdated(1, { status: 'complete' });
-      await vi.waitFor(() => expect(state.setActiveTab).toHaveBeenLastCalledWith(1));
+      await vi.waitFor(() => expect(state.setActiveTabs).toHaveBeenLastCalledWith([1]));
       await expect(evaluateCached('fresh owner captured evaluation')).resolves.toMatchObject({ cached: true });
       const freshFence = state.captureInferenceRequest.mock.results[0].value as { assertCurrent: () => void };
       duplicatePing.resolve({ alive: true });
@@ -417,7 +418,10 @@ describe('native background lifecycle and sender boundary', () => {
       await expect(evaluate('fresh owner evaluation')).resolves.toMatchObject({ shouldHide: false });
     });
 
-    it.each(['tab activation', 'window focus', 'window blur'] as const)('lets a newer %s beat a stale recovery focus snapshot', async event => {
+    // Another app taking focus changes no window, so that lookup still counts.
+    it.each([
+      ['tab activation', [2]], ['window focus', [2]], ['window blur', [1, 2]],
+    ] as const)('after a %s during recovery the active tabs are %j', async (event, expected) => {
       await registerFocusedPage();
       const otherTab = { id: 2, status: 'complete' } as chrome.tabs.Tab;
       await expect(send({ type: 'pageLoad' }, { ...contentSender, tab: { id: 2 }, documentId: 'document-other-tab' }))
@@ -426,15 +430,14 @@ describe('native background lifecycle and sender boundary', () => {
       vi.mocked(chrome.tabs.query).mockReturnValueOnce(focusGate.promise).mockResolvedValue([otherTab]);
       onUpdated(1, { status: 'loading' });
       onUpdated(1, { status: 'complete' });
-      await vi.waitFor(() => expect(chrome.tabs.query).toHaveBeenCalledTimes(4));
+      await vi.waitFor(() => expect(focusLookups()).toBe(3));
       if (event === 'tab activation') onActivated({ tabId: 2 });
       else if (event === 'window focus') onFocusChanged(2);
       else onFocusChanged(chrome.windows.WINDOW_ID_NONE);
-      const expectedActiveTab = event === 'window blur' ? null : 2;
-      await vi.waitFor(() => expect(state.setActiveTab).toHaveBeenLastCalledWith(expectedActiveTab));
+      await vi.waitFor(() => expect(state.setActiveTabs).toHaveBeenLastCalledWith(event === 'window blur' ? [] : [2]));
       focusGate.resolve([completeTab]);
       await new Promise(resolve => setTimeout(resolve, 0));
-      expect(state.setActiveTab).toHaveBeenLastCalledWith(expectedActiveTab);
+      expect(state.setActiveTabs).toHaveBeenLastCalledWith(expected);
       await expect(evaluateCached('still current unfocused SPA')).resolves.toMatchObject({ cached: true });
       expect(state.captureInferenceRequest.mock.results[0].value.assertCurrent).not.toThrow();
     });

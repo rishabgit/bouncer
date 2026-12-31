@@ -33,6 +33,7 @@ let onMessage: (
 let onStorageChanged: (changes: StorageChanges, areaName: string) => void;
 let onUpdated: (tabId: number, change: { status?: string }) => void;
 let onActivated: (info: { tabId: number }) => void;
+let onFocusChanged: (windowId: number) => void;
 let pipeline: typeof import('../../src/background/pipeline');
 let generateCacheKey: typeof import('../../src/shared/utils')['generateCacheKey'];
 let writeStorage: ReturnType<typeof vi.fn>;
@@ -108,11 +109,11 @@ beforeEach(async () => {
       onActivated: { addListener: vi.fn(listener => { onActivated = listener; }) }, onRemoved: { addListener: vi.fn() },
       onUpdated: { addListener: vi.fn(listener => { onUpdated = listener; }) },
     },
-    windows: { WINDOW_ID_NONE: -1, onFocusChanged: { addListener: vi.fn() } },
+    windows: { WINDOW_ID_NONE: -1, onFocusChanged: { addListener: vi.fn(listener => { onFocusChanged = listener; }) } },
   } as unknown as typeof chrome;
   runtime.infer.mockImplementation(async () => ({
     scores: [{ label: 'Sports', score: 0.1 }], textSent: 'A full post about sports',
-    rawResponse: 'no', inferenceTime: 0,
+    inferenceTime: 0,
     modelId: 'synthetic-decision-model',
     engine: 'llama.app',
     classifierFingerprint: runtime.engine.getClassifierFingerprint(),
@@ -125,7 +126,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   pipeline.clearTabQueue(1);
-  pipeline.setActiveTab(null);
+  pipeline.setActiveTabs([]);
   // Retired module timers must not write into a later test's Chrome fixture.
   await pipeline.clearEvaluationCache().catch(() => undefined);
   vi.useRealTimers();
@@ -288,11 +289,13 @@ describe('atomic local Bounce actions', () => {
     const evaluation = evaluate('old tab post');
     await vi.waitFor(() => expect(paused).toBe(true));
     const epoch = runtime.engine.operationEpoch;
+    vi.mocked(chrome.tabs.query).mockImplementation((async () => [{ id: 2 }]) as unknown as typeof chrome.tabs.query);
     onActivated({ tabId: 2 });
     settings.resolve({ enabled: true });
     await vi.waitFor(() => expect(pipeline.isKeyPending(1, generateCacheKey('old tab post'))).toBe(true));
     expect(runtime.infer).not.toHaveBeenCalled();
     expect(runtime.engine.operationEpoch).toBe(epoch);
+    vi.mocked(chrome.tabs.query).mockImplementation((async () => [{ id: 1 }]) as unknown as typeof chrome.tabs.query);
     onActivated({ tabId: 1 });
     await expect(evaluation).resolves.toMatchObject({ shouldHide: false, reasoning: 'No matching filters' });
     expect(runtime.infer).toHaveBeenCalledOnce();
@@ -580,7 +583,7 @@ describe('explicit post decisions fence automatic work', () => {
       }
       return value;
     });
-    pipeline.setActiveTab(1);
+    pipeline.setActiveTabs([1]);
     const result = new Promise(resolve => pipeline.enqueuePost(1, {
       evaluationId: 'manual-at-cache-miss', post, cacheKey: key, resolve,
       tabId: 1, postUrl: null, siteId: 'twitter',
@@ -688,7 +691,7 @@ describe('explicit post decisions fence automatic work', () => {
       }
       return Object.fromEntries(keys.filter(storageKey => storageKey in stored).map(storageKey => [storageKey, structuredClone(stored[storageKey])]));
     });
-    pipeline.setActiveTab(1);
+    pipeline.setActiveTabs([1]);
     const result = new Promise(resolve => {
       pipeline.enqueuePost(1, {
         evaluationId: 'pending-batch-cache-reader', post, cacheKey: key, resolve,
@@ -908,5 +911,173 @@ describe('explicit post decisions fence automatic work', () => {
       type: 'detectorResponse', detectorName: 'filter', shouldHide, reasoning,
     }));
     expect(runtime.infer).not.toHaveBeenCalled();
+  });
+});
+
+describe('X beside another window', () => {
+  // Window ID to the tab it shows. Tabs 1 and 2 are X, tab 9 is another site.
+  let shown: Record<number, number>;
+  let focused: number;
+  const secondX = { ...contentSender, documentId: 'document-two', tab: { id: 2 } };
+  const evaluateIn = (post: string, sender: chrome.runtime.MessageSender = contentSender) => send({
+    type: 'evaluatePost', evaluationId: `evaluation-${post}`, post, postUrl: null, siteId: 'twitter',
+  }, sender);
+  const settled = async (evaluation: Promise<unknown>) => {
+    let response: unknown = 'pending';
+    void evaluation.then(value => { response = value; });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    return response;
+  };
+
+  function focus(windowId: number): Promise<void> {
+    if (windowId !== chrome.windows.WINDOW_ID_NONE) focused = windowId;
+    onFocusChanged(windowId);
+    return new Promise(resolve => setTimeout(resolve, 0));
+  }
+  function show(windowId: number, tabId: number): Promise<void> {
+    shown[windowId] = tabId;
+    onActivated({ tabId });
+    return new Promise(resolve => setTimeout(resolve, 0));
+  }
+
+  beforeEach(async () => {
+    shown = { 10: 1, 20: 9 };
+    focused = 10;
+    vi.mocked(chrome.tabs.query).mockImplementation((async (query: chrome.tabs.QueryInfo) => Object.entries(shown)
+      .map(([windowId, id]) => ({ id, windowId: Number(windowId) }))
+      .filter(({ windowId }) => (!query.lastFocusedWindow || windowId === focused)
+        && (query.windowId === undefined || windowId === query.windowId))) as typeof chrome.tabs.query);
+    await send({ type: 'pageLoad' });
+  });
+  afterEach(() => { pipeline.clearTabQueue(2); });
+
+  it('keeps filtering an X window after another window takes focus', async () => {
+    await focus(20);
+    await expect(settled(evaluateIn('seen beside the other window'))).resolves.toMatchObject({ shouldHide: false });
+    await show(20, 8);
+    await expect(settled(evaluateIn('seen after a new tab there'))).resolves.toMatchObject({ shouldHide: false });
+  });
+
+  it('filters an X window that was never focused', async () => {
+    focused = 20;
+    shown[30] = 2;
+    await expect(settled(evaluateIn('first post of an unfocused window', secondX))).resolves.toMatchObject({ shouldHide: false });
+  });
+
+  it('leaves posts queued while their X tab is behind another tab, then resumes', async () => {
+    await show(10, 8);
+    const evaluation = evaluateIn('behind another tab');
+    await expect(settled(evaluation)).resolves.toBe('pending');
+    expect(runtime.infer).not.toHaveBeenCalled();
+    await show(10, 1);
+    await expect(settled(evaluation)).resolves.toMatchObject({ shouldHide: false });
+  });
+
+  it('serves the focused X window first, then the other', async () => {
+    shown[20] = 2;
+    await send({ type: 'pageLoad' }, secondX);
+    const order: string[] = [];
+    let release!: () => void;
+    const verdict = await runtime.infer({ text: '' }) as object;
+    runtime.infer.mockImplementation(async ({ text }: { text: string }) => {
+      order.push(text);
+      if (order.length === 1) await new Promise<void>(resolve => { release = resolve; });
+      return verdict;
+    });
+    const all = [evaluateIn('running'), evaluateIn('left waiting')];
+    await vi.waitFor(() => expect(order).toEqual(['running']));
+    await focus(20);
+    all.push(evaluateIn('right waiting', secondX));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    release();
+    await Promise.all(all);
+    expect(order).toEqual(['running', 'right waiting', 'left waiting']);
+  });
+
+  it('keeps the shown tabs when focus moves to another app', async () => {
+    await focus(chrome.windows.WINDOW_ID_NONE);
+    await expect(settled(evaluateIn('seen beside another app'))).resolves.toMatchObject({ shouldHide: false });
+  });
+});
+
+describe('manual decisions outlive automatic verdicts', () => {
+  const edit = (type: 'addFilterPhrase' | 'removeFilterPhrase', phrase: string) => send({ type, phrase, siteId: 'twitter' });
+  const restore = (post: string) => send({ type: 'overrideCacheEntry', post, shouldHide: false });
+
+  it('keeps a Restore through every filter change and drops automatic verdicts', async () => {
+    await evaluate('automatic post');
+    await restore('restored post');
+    await edit('addFilterPhrase', 'Crypto');
+    expect(cached('automatic post')).toBeUndefined();
+    await edit('removeFilterPhrase', 'Sports');
+    expect(cached('restored post')).toMatchObject({ shouldHide: false, userOverride: true });
+    await expect(evaluate('restored post')).resolves.toMatchObject({ shouldHide: false, userOverride: true, cached: true });
+  });
+
+  it('keeps a Bounce until its own filter is removed', async () => {
+    await bounce('bounced post', 'Crypto');
+    await edit('addFilterPhrase', 'Politics');
+    expect(cached('bounced post')).toMatchObject({ shouldHide: true, userOverride: true });
+    await edit('removeFilterPhrase', 'Crypto');
+    expect(cached('bounced post')).toBeUndefined();
+  });
+
+  it('still clears manual decisions when the whole cache is cleared', async () => {
+    await restore('restored post');
+    await pipeline.clearEvaluationCache();
+    expect(stored.evaluationCache).toEqual({});
+  });
+
+  it('limits automatic and manual entries separately, oldest first', async () => {
+    await restore('first restored');
+    for (let index = 0; index < 500; index++) {
+      pipeline.evaluationCache.set(`automatic-${index}`, { shouldHide: false, reasoning: '' });
+    }
+    await evaluate('newest post');
+    expect(pipeline.evaluationCache.size).toBe(501);
+    expect(pipeline.evaluationCache.has('automatic-0')).toBe(false);
+    expect(pipeline.evaluationCache.has(generateCacheKey('first restored'))).toBe(true);
+    for (let index = 0; index < 500; index++) {
+      pipeline.evaluationCache.set(`manual-${index}`, { shouldHide: false, reasoning: '', userOverride: true });
+    }
+    await restore('newest restored');
+    expect(pipeline.evaluationCache.size).toBe(1000);
+    expect(pipeline.evaluationCache.has(generateCacheKey('first restored'))).toBe(false);
+    expect(pipeline.evaluationCache.has(generateCacheKey('newest restored'))).toBe(true);
+  });
+
+  it('keeps the oldest manual decision when saving a new one fails', async () => {
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    for (let index = 0; index < 500; index++) {
+      pipeline.evaluationCache.set(`manual-${index}`, { shouldHide: false, reasoning: '', userOverride: true });
+    }
+    writeStorage.mockRejectedValueOnce(new Error('storage unavailable'));
+    await expect(restore('unsaved')).resolves.toMatchObject({ success: false });
+    expect(pipeline.evaluationCache.size).toBe(500);
+    expect(pipeline.evaluationCache.has('manual-0')).toBe(true);
+    errorLog.mockRestore();
+  });
+});
+
+describe('saved cache size', () => {
+  it('loads usable entries oldest first and leaves out verdicts from another model', async () => {
+    const entry = (timestamp: number, extra: Partial<EvaluationResult> = {}) => ({
+      shouldHide: false, reasoning: '', timestamp, classifierFingerprint: 'synthetic-decision-fingerprint', ...extra,
+    });
+    stored.evaluationCache = {
+      a: entry(3), b: entry(1), c: entry(4, { classifierFingerprint: 'decision-v1|{"id":"older"}' }),
+      d: entry(2, { userOverride: true, classifierFingerprint: undefined }),
+    };
+    vi.resetModules();
+    const fresh = await import('../../src/background/pipeline');
+    await fresh.loadCache();
+    expect([...fresh.evaluationCache.keys()]).toEqual(['b', 'd', 'a']);
+  });
+
+  it('saves neither the model settings nor the raw reply with every post', async () => {
+    const { decisionModelFingerprint } = await import('../../src/shared/decision-model');
+    expect(decisionModelFingerprint().length).toBeLessThan(40);
+    await evaluate('compact post');
+    expect(pipeline.evaluationCache.get(generateCacheKey('compact post'))).not.toHaveProperty('rawResponse');
   });
 });

@@ -207,7 +207,7 @@ export class LocalEngine {
         assertCurrent();
         return {
           scores, textSent: body.state,
-          rawResponse: JSON.stringify(response), inferenceTime: (performance.now() - started) / 1000,
+          inferenceTime: (performance.now() - started) / 1000,
           classifierFingerprint: this.getClassifierFingerprint(), modelId: DECISION_MODEL.id,
           engine: 'llama.app' as const,
         };

@@ -31,15 +31,12 @@ export function formatPostForEvaluation(post: PostContent): string {
   return post.text;
 }
 
-// Generate a compact cache key from the complete text-only model input.
-// The readable prefix helps diagnostics; a 64-bit-style dual hash plus length
-// keeps distinct long posts from aliasing when their first characters match.
-export function generateCacheKey(post: string): string {
-  const normalizedPost = post.replace(/\s+/g, ' ').trim();
-  let h1 = 0xdeadbeef ^ normalizedPost.length;
-  let h2 = 0x41c6ce57 ^ normalizedPost.length;
-  for (let index = 0; index < normalizedPost.length; index++) {
-    const code = normalizedPost.charCodeAt(index);
+// A 64-bit-style dual hash. It tells texts apart; it is not cryptographic.
+export function textHash(text: string): string {
+  let h1 = 0xdeadbeef ^ text.length;
+  let h2 = 0x41c6ce57 ^ text.length;
+  for (let index = 0; index < text.length; index++) {
+    const code = text.charCodeAt(index);
     h1 = Math.imul(h1 ^ code, 2654435761);
     h2 = Math.imul(h2 ^ code, 1597334677);
   }
@@ -47,8 +44,15 @@ export function generateCacheKey(post: string): string {
     ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
   h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507)
     ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
-  const fingerprint = `${(h2 >>> 0).toString(16).padStart(8, '0')}${(h1 >>> 0).toString(16).padStart(8, '0')}`;
-  return `${normalizedPost.length}:${fingerprint}:${normalizedPost.slice(0, 120)}`;
+  return `${(h2 >>> 0).toString(16).padStart(8, '0')}${(h1 >>> 0).toString(16).padStart(8, '0')}`;
+}
+
+// Generate a compact cache key from the complete text-only model input.
+// The readable prefix helps diagnostics; the hash plus length keeps distinct
+// long posts from aliasing when their first characters match.
+export function generateCacheKey(post: string): string {
+  const normalizedPost = post.replace(/\s+/g, ' ').trim();
+  return `${normalizedPost.length}:${textHash(normalizedPost)}:${normalizedPost.slice(0, 120)}`;
 }
 
 // HTML escape for safe DOM insertion

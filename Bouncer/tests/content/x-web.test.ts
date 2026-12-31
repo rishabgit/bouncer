@@ -19,6 +19,7 @@ const hidden = {
 };
 const keep = { shouldHide: false, reasoning: 'Visible' };
 const observers: MutationObserver[] = [];
+const visibilityListeners: EventListener[] = [];
 const resizeItem = vi.fn();
 let list: { resizeItem: typeof resizeItem; options?: { getItemKey(index: number): string | number } };
 const evaluations: { post: string; finish: (result: PipelineResponse) => void }[] = [];
@@ -138,6 +139,11 @@ beforeEach(async () => {
     el.dispatchEvent(new Event('load'));
     return el;
   });
+  const listen = document.addEventListener.bind(document);
+  vi.spyOn(document, 'addEventListener').mockImplementation((type: string, listener: EventListenerOrEventListenerObject, options?: boolean | AddEventListenerOptions) => {
+    if (type === 'visibilitychange') visibilityListeners.push(listener as EventListener);
+    listen(type, listener, options);
+  });
   chrome.runtime.getURL = path => 'chrome-extension://test/' + path;
   list = { resizeItem };
   saved = Promise.resolve({ success: true });
@@ -156,6 +162,7 @@ beforeEach(async () => {
 
 afterEach(() => {
   for (const observer of observers) observer.disconnect();
+  for (const listener of visibilityListeners.splice(0)) document.removeEventListener('visibilitychange', listener);
   observers.length = listeners.length = evaluations.length = 0;
   vi.clearAllTimers();
   vi.useRealTimers();
@@ -732,5 +739,178 @@ describe('x-web decisions and row ownership', () => {
     expect(evaluations).toHaveLength(2);
     expect(getComputedStyle(post()).display).toBe('none');
     expect(adapter.getPostUrl(row.querySelector('article')!)).toBe('https://x.com/writer/status/2');
+  });
+});
+
+describe('checks that failed', () => {
+  const status = (state: string, revision: number) => ({ state, message: '', revision });
+  const visibility = (value: 'hidden' | 'visible') => {
+    vi.spyOn(document, 'visibilityState', 'get').mockReturnValue(value);
+    vi.spyOn(document, 'hidden', 'get').mockReturnValue(value === 'hidden');
+    document.dispatchEvent(new Event('visibilitychange'));
+    return flush();
+  };
+
+  it('checks a failed post again once Llama.app is back, and leaves finished posts alone', async () => {
+    const failed = post(1);
+    const kept = post(2, 'A second set of words');
+    await start();
+    change('nativeModelStatus', status('unavailable', 1));
+    evaluations[0].finish({ error: 'local_model', reasoning: 'Start Llama.app' });
+    evaluations[1].finish(keep);
+    await flush();
+    expect(failed.querySelector('article')!.classList).toContain('ff-error');
+    change('nativeModelStatus', status('ready', 2));
+    await flush();
+    expect(evaluations.map(({ post }) => post)).toEqual([own, 'A second set of words', own]);
+    evaluations[2].finish(hidden);
+    await flush();
+    expect(failed.dataset.filteredByExtension).toBe('true');
+    expect(failed.querySelector('article')!.classList).not.toContain('ff-error');
+    expect(kept.dataset.filteredByExtension).toBeUndefined();
+    change('nativeModelStatus', status('unavailable', 3));
+    change('nativeModelStatus', status('ready', 4));
+    await flush();
+    expect(evaluations).toHaveLength(3);
+  });
+
+  it('checks failed posts again after a new post is scored, whatever the error was', async () => {
+    post(1);
+    post(2, 'Words that can never be scored');
+    await start();
+    evaluations[0].finish({ error: 'local_model', reasoning: 'HTTP 500' });
+    evaluations[1].finish({ error: 'local_model', reasoning: 'HTTP 500' });
+    await flush();
+    const scored = { ...keep, scores: [{ label: 'hype', score: 0 }] };
+    post(3, 'A third set of words');
+    await flush();
+    evaluations[2].finish({ ...scored, cached: true });
+    await flush();
+    expect(evaluations).toHaveLength(3);
+    post(4, 'A fourth set of words');
+    await flush();
+    evaluations[3].finish(scored);
+    await flush();
+    expect(evaluations.slice(4).map(({ post }) => post)).toEqual([own, 'Words that can never be scored']);
+    evaluations[4].finish(hidden);
+    evaluations[5].finish({ error: 'local_model', reasoning: 'too long' });
+    await flush();
+    // Each new score allows another try, up to three failures.
+    for (const [id, tries] of [[5, 1], [6, 0], [7, 0]]) {
+      const before = evaluations.length;
+      post(id, `Later words ${id}`);
+      await flush();
+      evaluations[before].finish(scored);
+      await flush();
+      expect(evaluations.length - before - 1).toBe(tries);
+      evaluations.slice(before + 1).forEach(({ finish }) => finish({ error: 'local_model', reasoning: 'too long' }));
+      await flush();
+    }
+  });
+
+  it.each([['ready', 2], ['error', 1]])('Check again with the model %s leaves %i requests', async (state, requests) => {
+    const send = vi.mocked(chrome.runtime.sendMessage);
+    const answer = send.getMockImplementation()! as (value: unknown) => Promise<unknown>;
+    send.mockImplementation((async (message: { type: string }) => message.type === 'getLocalModelStatus'
+      ? { success: true, status: status(state, 3) } : answer(message)) as typeof send);
+    post();
+    await start();
+    change('nativeModelStatus', status('error', 1));
+    evaluations[0].finish({ error: 'local_model', reasoning: 'Timed out' });
+    await flush();
+    const again = [...document.querySelectorAll('button')].find(button => button.textContent === 'Check again')!;
+    again.click();
+    await flush();
+    expect(evaluations).toHaveLength(requests);
+  });
+
+  it('stops when the model looks ready but keeps failing', async () => {
+    let revision = 0;
+    let answered = 0;
+    const flap = async (rounds = 20) => {
+      for (let round = 0; round < rounds; round++) {
+        change('nativeModelStatus', status('unavailable', ++revision));
+        for (; answered < evaluations.length; answered++) evaluations[answered].finish({ error: 'local_model', reasoning: 'dropped' });
+        await flush();
+        change('nativeModelStatus', status('ready', ++revision));
+        await flush();
+      }
+    };
+    post(1);
+    post(2, 'A second set of words');
+    await start();
+    await flap();
+    expect(evaluations).toHaveLength(6);
+    // Showing the tab again starts over, and so does a check that works.
+    await visibility('visible');
+    expect(evaluations).toHaveLength(8);
+    await flap(1);
+    for (; answered < 10; answered++) evaluations[answered].finish(keep);
+    await flush();
+    change('descriptions_twitter', ['hype', 'spoilers']);
+    await flush(300);
+    expect(evaluations).toHaveLength(12);
+    await flap();
+    expect(evaluations).toHaveLength(16);
+  });
+
+  it('checks a post again when its request was dropped while the tab was hidden', async () => {
+    const send = vi.mocked(chrome.runtime.sendMessage);
+    const answer = send.getMockImplementation()!;
+    let dropped = false;
+    send.mockImplementation((async (message: { type: string }) => {
+      if (message.type === 'evaluatePost' && !dropped) {
+        dropped = true;
+        throw new Error('The message channel closed before a response was received');
+      }
+      return (answer as (value: unknown) => Promise<unknown>)(message);
+    }) as typeof send);
+    const row = post();
+    await start();
+    expect(evaluations).toHaveLength(0);
+    await visibility('hidden');
+    expect(evaluations).toHaveLength(0);
+    await visibility('visible');
+    expect(evaluations).toHaveLength(1);
+    evaluations[0].finish(hidden);
+    await flush(300);
+    expect(row.dataset.filteredByExtension).toBe('true');
+    await visibility('visible');
+    expect(evaluations).toHaveLength(1);
+  });
+
+  it('does not check a failed post again after the reader bounced it', async () => {
+    const row = post();
+    await start();
+    evaluations[0].finish({ error: 'local_model', reasoning: 'Start Llama.app' });
+    await flush();
+    row.querySelector<HTMLElement>('.ff-bounce-button')!.click();
+    await flush();
+    submitBounce('hype');
+    await flush(300);
+    expect(row.dataset.filteredByExtension).toBe('true');
+    await visibility('visible');
+    expect(evaluations).toHaveLength(1);
+    expect(row.dataset.filteredByExtension).toBe('true');
+  });
+});
+
+describe('fading a fresh match', () => {
+  const fresh = { ...hidden, cached: false };
+  const place = (row: HTMLElement, top: number) => { row.getBoundingClientRect = () => new DOMRect(0, top, 500, 123); };
+
+  it.each([
+    ['on screen', 10, false], ['partly below the screen', window.innerHeight - 1, false],
+    ['below the screen', window.innerHeight, true], ['above the screen', -123, true],
+  ] as const)('%s', async (_name, top, immediate) => {
+    const row = post();
+    place(row, top);
+    await start();
+    evaluations[0].finish(fresh);
+    await flush();
+    expect(row.dataset.filteredByExtension === 'true').toBe(immediate);
+    expect(row.querySelector('article')!.style.opacity).toBe(immediate ? '' : '0');
+    await flush(300);
+    expect(row.dataset.filteredByExtension).toBe('true');
   });
 });

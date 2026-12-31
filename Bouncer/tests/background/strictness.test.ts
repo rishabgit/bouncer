@@ -109,7 +109,7 @@ beforeEach(async () => {
   } as unknown as typeof chrome;
   runtime.infer.mockImplementation(async () => ({
     scores: [{ label: 'Sports', score: 0.1 }], textSent: 'A full post about sports',
-    rawResponse: 'no', inferenceTime: 0,
+    inferenceTime: 0,
     modelId: 'synthetic-decision-model',
     engine: 'llama.app',
     classifierFingerprint: runtime.engine.getClassifierFingerprint(),
@@ -123,7 +123,7 @@ beforeEach(async () => {
 afterEach(async () => {
   pipeline.clearTabQueue(1);
   pipeline.clearTabQueue(2);
-  pipeline.setActiveTab(null);
+  pipeline.setActiveTabs([]);
   // Retired module timers must not write into a later test's Chrome fixture.
   await pipeline.clearEvaluationCache().catch(() => undefined);
   vi.useRealTimers();
@@ -280,7 +280,7 @@ describe('per-filter strictness through the trusted background', () => {
     expect(runtime.infer).not.toHaveBeenCalled();
   });
 
-  it('retains duplicate Strict phrases, makes new phrases Standard, and still clears cache on an ordered phrase edit', async () => {
+  it('retains duplicate Strict phrases, makes new phrases Standard, and still clears automatic verdicts on an ordered phrase edit', async () => {
     await strict('Sports', true);
     await bounce('duplicate Bounce', 'Sports');
     expect(stored.strictFilters_twitter).toEqual(['Sports']);
@@ -290,8 +290,8 @@ describe('per-filter strictness through the trusted background', () => {
     pipeline.evaluationCache.set(generateCacheKey('scored cache'), scoredResult());
     stored.descriptions_twitter = ['Politics', 'Sports'];
     await deliverFilterEvent(['Sports', 'Politics'], ['Politics', 'Sports']);
-    expect(pipeline.evaluationCache.size).toBe(0);
-    expect(stored.evaluationCache).toEqual({});
+    expect(cached('scored cache')).toBeUndefined();
+    expect(Object.values(stored.evaluationCache as Record<string, EvaluationResult>).map(entry => entry.userOverride)).toEqual([true, true]);
   });
 
   it.each([
@@ -345,7 +345,7 @@ describe('per-filter strictness through the trusted background', () => {
     inference.resolve(scoredResult());
     await expect(first).resolves.toMatchObject({ shouldHide: false, matches: [] });
     await expect(second).resolves.toMatchObject({ shouldHide: false, matches: [] });
-    pipeline.setActiveTab(2);
+    pipeline.setActiveTabs([2]);
     await expect(other).resolves.toMatchObject({ shouldHide: false, matches: [] });
     if (event === 'delayed') onStorageChanged(change, 'local');
     await send({ type: 'clearSinglePost', post: 'delayed-event-barrier' });
@@ -535,7 +535,7 @@ describe('per-filter strictness through the trusted background', () => {
     const read = deferred<Record<string, unknown>>();
     readStorage.mockImplementationOnce(() => read.promise);
     const result = pipeline.readCachedEvaluation(key);
-    await pipeline.handleFilterChange();
+    await pipeline.handleFilterChange(['Sports']);
     read.resolve({ descriptions_twitter: ['Sports'], strictFilters_twitter: [] });
     await expect(result).resolves.toBeUndefined();
     expect(pipeline.evaluationCache.size).toBe(0);

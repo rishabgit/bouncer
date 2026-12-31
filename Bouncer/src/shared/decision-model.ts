@@ -1,4 +1,5 @@
 import type { FilterScore } from '../types';
+import { textHash } from './utils.ts'; // Node loads this file directly in scripts/decision-eval.
 
 // Fixed operating points from the recorded decision-model evaluation.
 // Keep the evaluated question wording and construction fixed with the cutoff.
@@ -62,7 +63,8 @@ export const LLAMA_MODEL_INI = [
 ].join('\n');
 
 export function decisionModelFingerprint(model: Readonly<DecisionModel> = DECISION_MODEL): string {
-  return `decision-v1|${JSON.stringify(model)}`;
+  // Saved with every verdict, so keep it short.
+  return `decision-v1|${textHash(JSON.stringify(model))}`;
 }
 
 export const DECISION_CLASSIFIER_FINGERPRINT = decisionModelFingerprint();

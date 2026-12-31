@@ -16,7 +16,7 @@ function hidden(id: number, matches: string[], text = `Synthetic post ${id}`): F
   return {
     post: { text, textHtml: text, author: `Writer ${id}@writer${id} · 2h`, handle: `@writer${id}`, avatarUrl: null, timeText: '2h',
       quote: null, postUrl: `https://x.com/writer/status/${id}`, imageUrls: [], hasMediaContainer: false },
-    evaluationText: text, reasoning: '', rawResponse: '', category: matches.join(', '), matches, userOverride: false,
+    evaluationText: text, reasoning: '', category: matches.join(', '), matches, userOverride: false,
     classification: { textSent: 'A synthetic post with several words.', scores: filters.map(label => ({ label, score: matches.includes(label) ? 0.6 : 0.1 })) },
   } as unknown as FilteredPost;
 }

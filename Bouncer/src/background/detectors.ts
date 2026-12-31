@@ -4,7 +4,6 @@ import type { FilterScore } from '../types';
 export interface DetectorResult {
   scores: FilterScore[];
   textSent: string;
-  rawResponse?: string | null;
   inferenceTime?: number;
   classifierFingerprint?: string;
   modelId?: string;
